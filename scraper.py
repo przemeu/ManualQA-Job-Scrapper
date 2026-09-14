@@ -1295,14 +1295,19 @@ def scrape_linkedin(browser, deep=False):
     jobs = []
     
     search_queries = [
-        ("https://www.linkedin.com/jobs/search?keywords=Manual%20QA&location=Poland&f_WT=2", True),
-        ("https://www.linkedin.com/jobs/search?keywords=Tester%20Manualny&location=Poland&f_WT=2", True)
+        ("https://www.linkedin.com/jobs/search?keywords=Manual%20QA&location=Poland&f_WT=2&sortBy=DD", True),
+        ("https://www.linkedin.com/jobs/search?keywords=Tester%20Manualny&location=Poland&f_WT=2&sortBy=DD", True),
+        ("https://www.linkedin.com/jobs/search?keywords=QA%20Tester&location=Poland&f_WT=2&sortBy=DD", True),
+        ("https://www.linkedin.com/jobs/search?keywords=QA&location=Gda%C5%84sk&sortBy=DD", False),
+        ("https://www.linkedin.com/jobs/search?keywords=Tester&location=Gda%C5%84sk&sortBy=DD", False),
     ]
     if deep:
         search_queries.extend([
-            ("https://www.linkedin.com/jobs/search?keywords=QA%20Tester&location=Poland&f_WT=2", True),
-            ("https://www.linkedin.com/jobs/search?keywords=Tester%20Manualny&location=Gda%C5%84sk", False),
-            ("https://www.linkedin.com/jobs/search?keywords=QA&location=Gda%C5%84sk", False)
+            ("https://www.linkedin.com/jobs/search?keywords=Software%20Tester&location=Poland&f_WT=2&sortBy=DD", True),
+            ("https://www.linkedin.com/jobs/search?keywords=Tester%20Oprogramowania&location=Poland&f_WT=2&sortBy=DD", True),
+            ("https://www.linkedin.com/jobs/search?keywords=Quality%20Assurance&location=Poland&f_WT=2&sortBy=DD", True),
+            ("https://www.linkedin.com/jobs/search?keywords=QA&location=Gdynia&sortBy=DD", False),
+            ("https://www.linkedin.com/jobs/search?keywords=Tester&location=Gdynia&sortBy=DD", False),
         ])
         
     card_data = {}
@@ -1386,6 +1391,34 @@ def scrape_linkedin(browser, deep=False):
         candidates.append((url, item))
         
     logger.info(f"LinkedIn candidate manual QA jobs to visit: {len(candidates)}")
+    
+    # Prioritize candidates not yet in DB so inspection visits fresh/unseen offers first
+    import database
+    conn = database.get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT url, company, title FROM jobs")
+    db_rows = cursor.fetchall()
+    conn.close()
+    
+    existing_urls = set(parsers.clean_url(r['url']) for r in db_rows if r['url'])
+    existing_comp_titles = set(
+        (parsers.normalize_company(r['company'] or ''), parsers.normalize_title(r['title'] or ''))
+        for r in db_rows if r['company'] and r['title']
+    )
+
+    def is_candidate_in_db(c_tuple):
+        c_url, c_item = c_tuple
+        cu = parsers.clean_url(c_url)
+        nc = parsers.normalize_company(c_item.get('company', ''))
+        nt = parsers.normalize_title(c_item.get('title', ''))
+        if cu in existing_urls:
+            return True
+        if nc and nt and not parsers.is_generic_company(nc) and (nc, nt) in existing_comp_titles:
+            return True
+        return False
+
+    # Sort candidates: unseen first (False < True), then keep natural sort order
+    candidates.sort(key=lambda c: 1 if is_candidate_in_db(c) else 0)
     
     # Inspect up to 25 in normal, 60 in deep
     limit = 60 if deep else 25

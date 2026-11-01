@@ -66,6 +66,40 @@ def init_db():
         cursor.execute("ALTER TABLE jobs ADD COLUMN contract_type TEXT DEFAULT ''")
     except sqlite3.OperationalError:
         pass  # column already exists
+    try:
+        cursor.execute("ALTER TABLE jobs ADD COLUMN tech_stack TEXT DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        cursor.execute("ALTER TABLE jobs ADD COLUMN description_snapshot TEXT DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        cursor.execute("ALTER TABLE jobs ADD COLUMN stage_updated_at TEXT DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        cursor.execute("ALTER TABLE jobs ADD COLUMN repost_count INTEGER DEFAULT 1")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        cursor.execute("ALTER TABLE jobs ADD COLUMN first_seen_at TEXT DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
+
+    # Create job_activity_log table for Recruitment Timeline
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS job_activity_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            old_value TEXT DEFAULT '',
+            new_value TEXT DEFAULT '',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_activity_job_id ON job_activity_log(job_id)")
+
     # Create settings table
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS settings (
@@ -81,7 +115,13 @@ def init_db():
         'telegram_notifications': 'false',
         'telegram_token': '',
         'telegram_chat_id': '',
-        'last_scan_time': ''
+        'last_scan_time': '',
+        'linkedin_cookie_li_at': '',
+        'match_positive_keywords': 'Manual, API, Postman, SQL, REST API, Jira, ISTQB, Web',
+        'match_negative_keywords': 'German, Niemiecki, Francuski, French, 6+ years, Security Clearance',
+        'tax_mode': 'ryczalt_12',
+        'zus_mode': 'maly_zus',
+        'followup_days_threshold': '7'
     }
     for k, v in defaults.items():
         cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
@@ -95,6 +135,8 @@ def init_db():
     backfill_contract_types()
     backfill_normalize_dates()
     clean_database_duplicates()
+    backfill_tech_stack_and_timeline()
+    auto_ghost_stale_jobs()
 
 def infer_contract_type(title="", url="", source="", pay="", full_text=""):
     import re
@@ -194,7 +236,9 @@ def infer_company_from_job(row):
         slug = re.sub(r'-[0-9a-f]{8,}$', '', slug)
         m = re.split(r'-(?:senior|junior|mid|regular|lead|qa|tester|manual|quality|test|software|application)', slug, maxsplit=1, flags=re.I)
         if m and m[0]:
-            c = m[0].replace('-', ' ')
+            c = m[0]
+            c = re.sub(r'\bp-p\b', 'P&P', c, flags=re.I)
+            c = c.replace('-', ' ')
             return re.sub(r'\b(sp\s*z\s*o\s*o|sp\s*k|sa|inc|llc|gmbh)\b', '', c, flags=re.I).strip().title()
             
     # 3. NFJ: /job/(title)-(company)-(city)
@@ -247,12 +291,12 @@ def infer_company_from_job(row):
 def backfill_empty_companies():
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute("SELECT id, title, url, source, company FROM jobs WHERE company IS NULL OR company = ''")
+    cursor.execute("SELECT id, title, url, source, company FROM jobs WHERE company IS NULL OR company = '' OR company = 'Just Join IT'")
     rows = cursor.fetchall()
     updated = 0
     for r in rows:
         comp = infer_company_from_job(r)
-        if comp:
+        if comp and comp != "Just Join IT":
             cursor.execute("UPDATE jobs SET company = ? WHERE id = ?", (comp, r['id']))
             updated += 1
     conn.commit()
@@ -282,23 +326,184 @@ def get_all_settings() -> dict:
     conn.close()
     return {row['key']: row['value'] for row in rows}
 
-def update_job_pipeline(job_id: int, stage: str = None, notes: str = None, salary_asked: str = None, interview_date: str = None):
+def log_job_activity(job_id: int, event_type: str, old_value: str = "", new_value: str = "", conn=None):
+    close_at_end = False
+    if conn is None:
+        conn = get_db()
+        close_at_end = True
+    cursor = conn.cursor()
+    cursor.execute(
+        "INSERT INTO job_activity_log (job_id, event_type, old_value, new_value) VALUES (?, ?, ?, ?)",
+        (job_id, event_type, str(old_value or ''), str(new_value or ''))
+    )
+    if close_at_end:
+        conn.commit()
+        conn.close()
+
+def get_job_activity_log(job_id: int) -> List[Dict[str, Any]]:
     conn = get_db()
     cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id, job_id, event_type, old_value, new_value, created_at FROM job_activity_log WHERE job_id = ? ORDER BY created_at ASC, id ASC",
+        (job_id,)
+    )
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+def backfill_tech_stack_and_timeline():
+    import parsers
+    from datetime import datetime
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, title, url, notes, description_snapshot, tech_stack, status, stage, published_at, created_at, stage_updated_at, first_seen_at, repost_count FROM jobs")
+    rows = cursor.fetchall()
+    now_str = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
+    for r in rows:
+        updates = []
+        params = []
+        if not (r['tech_stack'] or '').strip():
+            combined = f"{r['title'] or ''} {(r['url'] or '').replace('-', ' ')} {r['notes'] or ''} {r['description_snapshot'] or ''}"
+            tags = parsers.extract_tech_stack(combined, max_tags=9)
+            if tags:
+                updates.append("tech_stack = ?")
+                params.append(", ".join(tags))
+        if not (r['first_seen_at'] or '').strip():
+            first_seen = (r['published_at'] or '').strip() or (r['created_at'] or '')[:10] or now_str[:10]
+            updates.append("first_seen_at = ?")
+            params.append(first_seen)
+        if not (r['stage_updated_at'] or '').strip():
+            if (r['stage'] or 'Applied') in ('Recruiter Screen', 'Tech Interview', 'Offer'):
+                base_ts = now_str
+            else:
+                base_ts = (r['created_at'] or '').strip() or (f"{r['published_at']} 12:00:00" if (r['published_at'] or '').strip() else now_str)
+            updates.append("stage_updated_at = ?")
+            params.append(base_ts)
+        elif (r['stage'] or '') in ('Recruiter Screen', 'Tech Interview', 'Offer') and (r['stage_updated_at'] or '').strip() == (r['created_at'] or '').strip():
+            # Fix legacy interview-stage records whose stage_updated_at was backfilled to initial scrape created_at
+            updates.append("stage_updated_at = ?")
+            params.append(now_str)
+            cursor.execute(
+                "UPDATE job_activity_log SET created_at = ? WHERE job_id = ? AND event_type = 'STAGE_CHANGE' AND new_value = ?",
+                (now_str, r['id'], r['stage'])
+            )
+        if r['repost_count'] is None or r['repost_count'] < 1:
+            updates.append("repost_count = 1")
+
+        if updates:
+            params.append(r['id'])
+            cursor.execute(f"UPDATE jobs SET {', '.join(updates)} WHERE id = ?", tuple(params))
+
+        # Seed initial activity log for ACCEPTED/APPLIED jobs if empty
+        if r['status'] in ('APPLIED', 'ACCEPTED'):
+            cursor.execute("SELECT COUNT(*) as cnt FROM job_activity_log WHERE job_id = ?", (r['id'],))
+            cnt = cursor.fetchone()['cnt']
+            if cnt == 0:
+                seed_ts = (r['created_at'] or '').strip() or now_str
+                st = r['stage'] or 'Applied'
+                cursor.execute(
+                    "INSERT INTO job_activity_log (job_id, event_type, old_value, new_value, created_at) VALUES (?, 'STATUS_CHANGE', 'NEW', 'ACCEPTED', ?)",
+                    (r['id'], seed_ts)
+                )
+                if st and st != 'To Apply':
+                    st_ts = now_str if st in ('Recruiter Screen', 'Tech Interview', 'Offer') else seed_ts
+                    cursor.execute(
+                        "INSERT INTO job_activity_log (job_id, event_type, old_value, new_value, created_at) VALUES (?, 'STAGE_CHANGE', 'To Apply', ?, ?)",
+                        (r['id'], st, st_ts)
+                    )
+    conn.commit()
+    conn.close()
+
+def auto_ghost_stale_jobs(ghost_after_days: int = 50) -> int:
+    """
+    Automatically moves ACCEPTED/APPLIED jobs that are still in 'Applied' or 'To Apply'
+    with follow-up / stagnation > ghost_after_days (default 50 days) to stage 'Ghosted'.
+    """
+    from datetime import datetime
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id, stage, stage_updated_at, created_at, published_at FROM jobs WHERE status IN ('APPLIED', 'ACCEPTED') AND COALESCE(stage, 'Applied') IN ('Applied', 'To Apply', '')"
+    )
+    rows = cursor.fetchall()
+    now_dt = datetime.utcnow()
+    now_str = now_dt.strftime('%Y-%m-%d %H:%M:%S')
+    ghosted_count = 0
+
+    for r in rows:
+        stage_ts = (r['stage_updated_at'] or r['created_at'] or r['published_at'] or '').strip()
+        if not stage_ts:
+            continue
+        days_in_stage = 0
+        try:
+            clean_ts = stage_ts[:19].replace('T', ' ')
+            fmt = '%Y-%m-%d %H:%M:%S' if len(clean_ts) > 10 else '%Y-%m-%d'
+            st_dt = datetime.strptime(clean_ts, fmt)
+            days_in_stage = max(0, (now_dt - st_dt).days)
+        except Exception:
+            days_in_stage = 0
+
+        if days_in_stage > ghost_after_days:
+            old_st = (r['stage'] or 'Applied').strip() or 'Applied'
+            cursor.execute("UPDATE jobs SET stage = 'Ghosted' WHERE id = ?", (r['id'],))
+            cursor.execute(
+                "INSERT INTO job_activity_log (job_id, event_type, old_value, new_value, created_at) VALUES (?, 'STAGE_CHANGE', ?, 'Ghosted', ?)",
+                (r['id'], old_st, now_str)
+            )
+            ghosted_count += 1
+
+    if ghosted_count > 0:
+        conn.commit()
+    conn.close()
+    return ghosted_count
+
+def update_job_pipeline(job_id: int, stage: str = None, notes: str = None, salary_asked: str = None, interview_date: str = None, description_snapshot: str = None, tech_stack: str = None):
+    from datetime import datetime
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT stage, notes, salary_asked, interview_date FROM jobs WHERE id = ?", (job_id,))
+    current = cursor.fetchone()
+    old_stage = (current['stage'] if current else '') or 'To Apply'
+    old_notes = (current['notes'] if current else '') or ''
+    old_date = (current['interview_date'] if current else '') or ''
+
     updates = []
     params = []
+    now_str = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
+    stage_ts_updated = False
     if stage is not None:
         updates.append("stage = ?")
         params.append(stage)
+        if stage != old_stage:
+            updates.append("stage_updated_at = ?")
+            params.append(now_str)
+            stage_ts_updated = True
+            log_job_activity(job_id, 'STAGE_CHANGE', old_stage, stage, conn=conn)
     if notes is not None:
         updates.append("notes = ?")
         params.append(notes)
+        if notes.strip() and notes.strip() != old_notes.strip():
+            if not stage_ts_updated:
+                updates.append("stage_updated_at = ?")
+                params.append(now_str)
+                stage_ts_updated = True
+            log_job_activity(job_id, 'NOTE_UPDATED', '', notes.strip()[:120], conn=conn)
     if salary_asked is not None:
         updates.append("salary_asked = ?")
         params.append(salary_asked)
     if interview_date is not None:
         updates.append("interview_date = ?")
         params.append(interview_date)
+        if interview_date.strip() != old_date.strip() and not stage_ts_updated:
+            updates.append("stage_updated_at = ?")
+            params.append(now_str)
+            stage_ts_updated = True
+    if description_snapshot is not None:
+        updates.append("description_snapshot = ?")
+        params.append(description_snapshot)
+    if tech_stack is not None:
+        updates.append("tech_stack = ?")
+        params.append(tech_stack)
         
     if updates:
         params.append(job_id)

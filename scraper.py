@@ -6,6 +6,9 @@ import time
 import json
 import re
 import requests
+import urllib.request
+from datetime import datetime
+import company_scrapers
 
 METRICS = {
     "scanned": 0,
@@ -65,27 +68,47 @@ def update_progress(portal: str = "", title: str = "", status: str = ""):
     if status:
         SCRAPER_STATE["current_status"] = status
 
+AUDIT_LOG = []
+
 def record_scanned(portal: str, title: str = ""):
     global SCRAPER_STATE, METRICS
     METRICS["scanned"] += 1
     SCRAPER_STATE["scanned"] += 1
     update_progress(portal, title, f"Checking: {title}" if title else f"Scanning {portal}...")
 
-def record_rejected_automation(portal: str, title: str = ""):
-    global SCRAPER_STATE, METRICS
+def record_rejected_automation(portal: str, title: str = "", reason: str = "Automation Filter"):
+    global SCRAPER_STATE, METRICS, AUDIT_LOG
     METRICS["automation_rejected"] += 1
     SCRAPER_STATE["automation_rejected"] += 1
+    AUDIT_LOG.append({
+        "portal": portal,
+        "title": title or "Unknown",
+        "status": "REJECTED",
+        "reason": reason or "Automation Keywords"
+    })
     update_progress(portal, title, f"Rejected (Automation): {title}" if title else "Rejected automation")
 
 def record_rejected_other(portal: str, title: str = "", reason: str = "Filter"):
-    global SCRAPER_STATE, METRICS
+    global SCRAPER_STATE, METRICS, AUDIT_LOG
     METRICS["other_rejected"] += 1
     SCRAPER_STATE["other_rejected"] += 1
+    AUDIT_LOG.append({
+        "portal": portal,
+        "title": title or "Unknown",
+        "status": "REJECTED",
+        "reason": reason
+    })
     update_progress(portal, title, f"Rejected ({reason}): {title}" if title else f"Rejected {reason}")
 
 def record_accepted(portal: str, title: str = ""):
-    global SCRAPER_STATE
+    global SCRAPER_STATE, AUDIT_LOG
     SCRAPER_STATE["passed"] += 1
+    AUDIT_LOG.append({
+        "portal": portal,
+        "title": title or "Unknown",
+        "status": "ACCEPTED",
+        "reason": "Passed filters"
+    })
     update_progress(portal, title, f"Accepted: {title}" if title else "Accepted")
 
 logging.basicConfig(
@@ -142,8 +165,8 @@ def dismiss_cookie_consent(page):
         try:
             btn = page.query_selector(selector)
             if btn and btn.is_visible():
-                btn.click()
-                page.wait_for_timeout(1000)
+                btn.click(timeout=1500)
+                page.wait_for_timeout(500)
                 logger.info(f"  Dismissed cookie consent: {selector}")
                 return True
         except:
@@ -154,15 +177,15 @@ def dismiss_cookie_consent(page):
 def get_job_urls(page, list_url, link_selector, prefix="", max_urls=15):
     """Helper to load a list page and extract job URLs."""
     try:
-        page.goto(list_url, wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(4000)
+        page.goto(list_url, wait_until="domcontentloaded", timeout=20000)
+        page.wait_for_timeout(2500)
         dismiss_cookie_consent(page)
         
         # Scroll to load more — deep search scrolls much more
-        scroll_count = 8 if max_urls > 15 else 2
+        scroll_count = max(4, min(18, max_urls // 7))
         for _ in range(scroll_count):
-            page.mouse.wheel(0, 2000)
-            page.wait_for_timeout(1500)
+            page.mouse.wheel(0, 2500)
+            page.wait_for_timeout(1000)
         
         elements = page.query_selector_all('a')
         urls = []
@@ -182,27 +205,91 @@ def get_job_urls(page, list_url, link_selector, prefix="", max_urls=15):
         return []
 
 
+def extract_jjit_company(soup, url):
+    """Extract company name from JustJoinIT using ld+json, h2 heading, or URL slug."""
+    import html
+    # 1. Check ld+json JobPosting
+    for s in soup.find_all('script', type='application/ld+json'):
+        if s.string:
+            try:
+                d = json.loads(s.string)
+                if isinstance(d, dict) and d.get('@type') == 'JobPosting':
+                    h_org = d.get('hiringOrganization')
+                    if h_org and isinstance(h_org, dict):
+                        name = h_org.get('name')
+                        if name and str(name).strip().lower() not in ['just join it', 'justjoinit', 'unknown', '']:
+                            clean = html.unescape(str(name)).strip()
+                            clean = re.sub(r'\s*sp\.\s*z\s*o\.\s*o\.?|\s*s\.a\.?|\s*sp\.k\.?', '', clean, flags=re.I).strip()
+                            if clean:
+                                return clean
+            except Exception:
+                pass
+
+    # 2. Check h2 tag (JJIT renders company name in h2)
+    for h2 in soup.find_all('h2'):
+        txt = h2.get_text(strip=True)
+        if txt and len(txt) < 80 and txt.lower() not in ['just join it', 'job description', 'tech stack', 'office location', 'o firmie', 'about us']:
+            clean = re.sub(r'\s*sp\.\s*z\s*o\.\s*o\.?|\s*s\.a\.?|\s*sp\.k\.?', '', txt, flags=re.I).strip()
+            if clean:
+                return clean
+
+    # 3. Fallback to URL slug
+    slug = url.split('/job-offer/')[-1].split('?')[0].rstrip('/')
+    slug = re.sub(r'-[0-9a-f]{8,}$', '', slug)
+    m = re.split(r'-(?:senior|junior|mid|regular|lead|qa|tester|manual|quality|test|software|application)', slug, maxsplit=1, flags=re.I)
+    if m and m[0]:
+        c = m[0]
+        c = re.sub(r'\bp-p\b', 'P&P', c, flags=re.I)
+        c = c.replace('-', ' ')
+        c = re.sub(r'\b(sp\s*z\s*o\s*o|sp\s*k|sa|inc|llc|gmbh)\b', '', c, flags=re.I).strip()
+        if c:
+            return c.title()
+
+    return "Unknown Company"
+
+
 def scrape_jjit(browser, deep=False):
     logger.info("Scraping Just Join IT...")
     update_progress("JJIT", "", "Scanning Just Join IT listings...")
     jobs = []
-    page = browser.new_page()
-    max_urls = 50 if deep else 15
+    context = create_stealth_context(browser)
+    page = context.new_page()
+    max_urls = 120 if deep else 50
     
     urls = []
-    urls += get_job_urls(page, "https://justjoin.it/all-locations/testing", "/job-offer/", "https://justjoin.it", max_urls)
-    urls += get_job_urls(page, "https://justjoin.it/trojmiasto/testing", "/job-offer/", "https://justjoin.it", max_urls)
-    urls += get_job_urls(page, "https://justjoin.it/remote/testing", "/job-offer/", "https://justjoin.it", max_urls)
+    urls += get_job_urls(page, "https://justjoin.it/job-offers/all-locations/testing?workplace-type=remote", "/job-offer/", "https://justjoin.it", max_urls)
+    urls += get_job_urls(page, "https://justjoin.it/job-offers/trojmiasto/testing", "/job-offer/", "https://justjoin.it", max_urls)
+    urls += get_job_urls(page, "https://justjoin.it/job-offers/all-locations/testing", "/job-offer/", "https://justjoin.it", max_urls)
+    if deep:
+        urls += get_job_urls(page, "https://justjoin.it/job-offers/all-locations?keyword=tester&workplace-type=remote", "/job-offer/", "https://justjoin.it", 40)
+        urls += get_job_urls(page, "https://justjoin.it/job-offers/trojmiasto?keyword=tester", "/job-offer/", "https://justjoin.it", 40)
     urls = list(set(urls))
     
     for url in urls:
+        # Fast pre-filter by URL slug before navigating (skips 80%+ of unwanted page loads)
+        slug = url.split('/job-offer/')[-1].split('?')[0].lower()
+        if any(kw in slug for kw in [
+            'automation', 'automatyz', 'sdet', 'developer', 'programista',
+            'architect', 'devops', 'sysadmin', 'penetration', 'pentest',
+            'performance', 'wydajnosc', 'release-manager', 'intern', 'staz',
+            'trener', 'trainer', 'python', 'java', 'c-sharp', 'golang', 'rust'
+        ]):
+            record_scanned("JJIT", url)
+            if any(kw in slug for kw in ['automation', 'automatyz', 'sdet', 'python', 'java', 'c-sharp']):
+                record_rejected_automation("JJIT", slug)
+            else:
+                record_rejected_other("JJIT", slug, "Title")
+            logger.info(f"  REJECTED (JJIT) slug: {slug}")
+            continue
+
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=25000)
-            page.wait_for_timeout(2000)
+            page.goto(url, wait_until="domcontentloaded", timeout=15000)
+            page.wait_for_timeout(1000)
             dismiss_cookie_consent(page)
             
             html = page.content()
             soup = BeautifulSoup(html, 'html.parser')
+            
             
             title_node = soup.find('h1')
             title = title_node.get_text(strip=True) if title_node else ""
@@ -216,43 +303,92 @@ def scrape_jjit(browser, deep=False):
                     record_rejected_other("JJIT", title, "Title")
                 continue
             
-            # Extract location from structured ld+json and offer header
-            is_remote = False
+            # Remove "Similar offers" / "Podobne oferty" carousel and ads to avoid data contamination
+            for similar_container in soup.find_all(lambda t: t.name in ['div', 'section'] and any(kw in t.get_text(separator=' ', strip=True)[:40].lower() for kw in ['similar offers', 'podobne oferty', 'recommended by just join it', 'advertisement:'])):
+                try:
+                    similar_container.decompose()
+                except Exception:
+                    pass
+            
+            # Locate offer header container (parent tree around h1)
+            header_container = title_node
+            for _ in range(3):
+                if header_container.parent and header_container.parent.name not in ['main', 'body']:
+                    header_container = header_container.parent
+                    
+            header_text = header_container.get_text(separator=' ', strip=True) if header_container else ""
+            
+            # Check workplace chips strictly within the offer header
+            header_chips = []
+            if header_container:
+                for tag in header_container.find_all(['div', 'span', 'p']):
+                    txt = tag.get_text(strip=True).lower()
+                    if txt in ['hybrid', 'hybrydowo', 'partly remote', 'remote', 'zdalnie', 'office', 'stacjonarnie', 'praca stacjonarna']:
+                        if txt not in header_chips:
+                            header_chips.append(txt)
+                            
+            is_hybrid = any(k in header_chips for k in ['hybrid', 'hybrydowo', 'partly remote'])
+            is_office = any(k in header_chips for k in ['office', 'stacjonarnie', 'praca stacjonarna'])
+            is_remote_chip = any(k in header_chips for k in ['remote', 'zdalnie'])
+            
+            # Check location from header text and JSON-LD
             city = ""
+            m_pom = parsers.POMERANIA_REGEX.search(header_text)
+            if m_pom:
+                city = m_pom.group(0).title()
+            else:
+                for s in soup.find_all('script', type='application/ld+json'):
+                    if s.string:
+                        try:
+                            d = json.loads(s.string)
+                            loc = d.get('jobLocation')
+                            if loc and isinstance(loc, dict):
+                                addr = loc.get('address', {})
+                                c_name = addr.get('addressLocality', '')
+                                if parsers.POMERANIA_REGEX.search(c_name):
+                                    city = c_name
+                                    break
+                        except Exception: pass
+                        
+            other_city = ""
+            if not city:
+                m_other = parsers.NON_POMERANIA_CITIES_REGEX.search(header_text)
+                if m_other:
+                    other_city = m_other.group(0).title()
+                    
+            # Check JSON-LD telecommute status
+            ld_telecommute = False
             for s in soup.find_all('script', type='application/ld+json'):
                 if s.string:
                     try:
                         d = json.loads(s.string)
                         if d.get('jobLocationType') == 'TELECOMMUTE':
-                            is_remote = True
-                        loc = d.get('jobLocation')
-                        if loc and isinstance(loc, dict):
-                            addr = loc.get('address', {})
-                            c_name = addr.get('addressLocality', '')
-                            if parsers.POMERANIA_REGEX.search(c_name):
-                                city = c_name
-                    except: pass
-            
-            # Check offer header elements near h1
-            header_node = title_node.find_parent('div') if title_node else None
-            header_text = header_node.get_text(separator=' ') if header_node else ""
-            if parsers.REMOTE_REGEX.search(header_text) or '100% remote' in header_text.lower():
-                is_remote = True
-            m_city = parsers.CITY_REGEX.search(header_text)
-            if m_city:
-                city = m_city.group(0).title()
-                
-            # Check for explicit on-site requirement (e.g. 100% stacjonarnie in non-Tricity)
-            main_node = soup.find('main') or soup
-            main_text = main_node.get_text(separator=' ')
-            if '100% stacjonarnie' in main_text.lower() or 'praca stacjonarna' in main_text.lower():
+                            ld_telecommute = True
+                            break
+                    except Exception: pass
+                    
+            # Strict workplace evaluation:
+            # 1. Hybrid or Office: only allowed if located in Pomerania/Trójmiasto!
+            if is_hybrid or is_office:
+                is_remote = False
                 if not city:
-                    is_remote = False
+                    logger.info(f"  REJECTED (JJIT) non-Pomerania hybrid/office: {title} @ {other_city or 'Non-Pomerania'}")
+                    record_rejected_other("JJIT", title, "Location")
+                    continue
+            elif is_remote_chip:
+                is_remote = True
+            elif ld_telecommute and not other_city:
+                is_remote = True
+            else:
+                is_remote = False
             
             if not is_remote and not city:
                 logger.info(f"  REJECTED (JJIT) location: {title}")
                 record_rejected_other("JJIT", title, "Location")
                 continue
+                
+            main_node = soup.find('main') or soup
+            main_text = main_node.get_text(separator=' ')
                 
             # Check contract
             if not parsers.CONTRACT_REGEX.search(main_text):
@@ -271,30 +407,54 @@ def scrape_jjit(browser, deep=False):
                             for req_word in ['wymagania', 'oczekujemy', 'requirements', 'must have', 'required']:
                                 if req_word in desc.lower():
                                     idx = desc.lower().find(req_word)
-                                    if parsers.AUTOMATION_TOOLS_REGEX.search(desc[idx:idx+900]):
+                                    req_slice = desc[idx:idx+900]
+                                    # Exclude nice-to-have / mile widziane sections
+                                    for nth in ['mile widziane', 'nice to have', 'dodatkowym atutem', 'opcjonalnie', 'mile widziana']:
+                                        if nth in req_slice.lower():
+                                            nth_idx = req_slice.lower().find(nth)
+                                            req_slice = req_slice[:nth_idx]
+                                    if parsers.AUTOMATION_TOOLS_REGEX.search(req_slice):
                                         has_auto_tools = True
                                         break
                     except: pass
                     
             if not has_auto_tools:
-                for sec_kw in ['wymagania', 'oczekujemy', 'requirements', 'must have', 'required skills', 'technologie', 'skills']:
-                    sec_el = soup.find(string=lambda s, kw=sec_kw: s and kw in s.lower())
-                    if sec_el:
-                        parent = sec_el.find_parent('section') or sec_el.find_parent('div')
+                # Check HTML requirements only if not already detected from clean JSON-LD description
+                for sec_kw in ['wymagania', 'oczekujemy', 'requirements', 'must have', 'required skills']:
+                    for sec_el in soup.find_all(string=lambda s, kw=sec_kw: s and kw in s.lower()):
+                        # Avoid similar offers / recommended cards leaking into requirements
+                        if any('similar' in str(anc.get('class', '')).lower() or 'carousel' in str(anc.get('class', '')).lower() for anc in sec_el.parents if hasattr(anc, 'get')):
+                            continue
+                        parent = sec_el.find_next(['ul', 'ol', 'div'])
                         if parent:
-                            p_text = parent.get_text(separator=' ')
+                            p_text = parent.get_text(separator=' ')[:1500]
+                            for nth in ['mile widziane', 'nice to have', 'dodatkowym atutem', 'opcjonalnie']:
+                                if nth in p_text.lower():
+                                    p_text = p_text[:p_text.lower().find(nth)]
                             if parsers.AUTOMATION_TOOLS_REGEX.search(p_text):
                                 has_auto_tools = True
                                 break
+                    if has_auto_tools:
+                        break
                                 
             if has_auto_tools:
                 logger.info(f"  REJECTED (JJIT) automation tools: {title}")
                 record_rejected_automation("JJIT", title)
                 continue
             
-            city_display = "Remote" if is_remote and not city else (f"{city} / Remote" if is_remote and city else city)
-            company_node = soup.find(lambda t: t.name in ['h2', 'span', 'div'] and any(c in t.get('class', []) for c in ['company', 'employer']))
-            company = company_node.get_text(strip=True) if company_node else "Just Join IT"
+            if is_hybrid:
+                city_display = f"{city} (Hybrid)"
+            elif is_office:
+                city_display = f"{city} (Office)"
+            elif is_remote and city:
+                city_display = f"{city} / Remote"
+            elif is_remote:
+                city_display = "Remote"
+            else:
+                city_display = city
+            company = extract_jjit_company(soup, url)
+            portal_skills = parsers.extract_portal_required_skills(soup, 'JJIT')
+            stack_tags = ", ".join(parsers.extract_tech_stack(f"{title} {main_text}", max_tags=9, portal_skills=portal_skills))
             
             jobs.append({
                 'title': title,
@@ -303,7 +463,8 @@ def scrape_jjit(browser, deep=False):
                 'source': 'JJIT',
                 'city': city_display,
                 'pay': parsers.extract_jjit_salary(soup),
-                'published_at': parsers.extract_published_date(soup, main_text)
+                'published_at': parsers.extract_published_date(soup, main_text),
+                'tech_stack': stack_tags
             })
             record_accepted("JJIT", title)
             logger.info(f"  ACCEPTED (JJIT): {title} @ {company}")
@@ -312,6 +473,7 @@ def scrape_jjit(browser, deep=False):
             logger.error(f"Error parsing JJIT job {url}: {e}")
             
     page.close()
+    context.close()
     return jobs
 
 
@@ -319,273 +481,355 @@ def scrape_nfj(browser, deep=False):
     logger.info("Scraping No Fluff Jobs...")
     update_progress("NFJ", "", "Scanning No Fluff Jobs listings...")
     jobs = []
-    page = browser.new_page()
-    max_urls = 50 if deep else 15
     
-    urls = []
-    urls += get_job_urls(page, "https://nofluffjobs.com/pl/testing", "/pl/job/", "https://nofluffjobs.com", max_urls)
-    urls += get_job_urls(page, "https://nofluffjobs.com/pl/praca-zdalna/testing", "/pl/job/", "https://nofluffjobs.com", max_urls)
-    urls += get_job_urls(page, "https://nofluffjobs.com/pl/trojmiasto/testing", "/pl/job/", "https://nofluffjobs.com", max_urls)
-    urls = list(set(urls))
+    listing_urls = [
+        "https://nofluffjobs.com/pl/trojmiasto/testing",
+        "https://nofluffjobs.com/pl/praca-zdalna/testing",
+        "https://nofluffjobs.com/pl/testing"
+    ]
+    if deep:
+        listing_urls.extend([
+            "https://nofluffjobs.com/pl/trojmiasto/testing?page=2",
+            "https://nofluffjobs.com/pl/praca-zdalna/testing?page=2",
+            "https://nofluffjobs.com/pl/praca-zdalna/testing?page=3",
+            "https://nofluffjobs.com/pl/testing?page=2",
+            "https://nofluffjobs.com/pl/testing?page=3",
+        ])
+        
+    context = None
+    page = None
+    seen_urls = set()
     
-    for url in urls:
+    def get_html(u):
+        # 1. Fast direct HTTP request (bypasses heavy browser navigation and prevents hangs)
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            req = urllib.request.Request(
+                u,
+                headers={
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
+                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                    'Accept-Language': 'pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7'
+                }
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if resp.status == 200:
+                    return resp.read().decode('utf-8', errors='replace')
+        except Exception as err:
+            logger.debug(f"Direct HTTP fetch failed for {u}: {err}, falling back to browser")
+            
+        # 2. Browser fallback if direct HTTP is ever blocked
+        nonlocal context, page
+        try:
+            if context is None:
+                context = create_stealth_context(browser)
+                page = context.new_page()
+            page.goto(u, wait_until="domcontentloaded", timeout=20000)
             page.wait_for_timeout(2000)
             dismiss_cookie_consent(page)
-            
-            html = page.content()
+            return page.content()
+        except Exception as err:
+            logger.error(f"Browser navigation failed for {u}: {err}")
+            return ""
+
+    try:
+        for list_url in listing_urls:
+            update_progress("NFJ", list_url, f"Scanning {list_url}...")
+            html = get_html(list_url)
+            if not html:
+                continue
+                
             soup = BeautifulSoup(html, 'html.parser')
-            
-            title_node = soup.find('h1')
-            title = title_node.get_text(strip=True) if title_node else ""
-            record_scanned("NFJ", title or url)
-            
-            if not parsers.is_title_valid(title):
-                logger.info(f"  REJECTED (NFJ) title: {title}")
-                if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
-                    record_rejected_automation("NFJ", title)
-                else:
-                    record_rejected_other("NFJ", title, "Title")
+            script = soup.find('script', id='serverApp-state')
+            if not script or not script.string:
                 continue
-            
-            # Extract location from structured ld+json and header badges
-            is_remote = False
-            city = ""
-            company = "No Fluff Jobs"
-            
-            for s in soup.find_all('script', type='application/ld+json'):
-                if s.string:
-                    try:
-                        d = json.loads(s.string)
-                        items = d.get('@graph', [d]) if isinstance(d, dict) else []
-                        for item in items:
-                            if not isinstance(item, dict): continue
-                            if item.get('jobLocationType') == 'TELECOMMUTE':
-                                is_remote = True
-                            loc = item.get('jobLocation')
-                            if loc and isinstance(loc, dict):
-                                addr = loc.get('address', {})
-                                c_name = addr.get('addressLocality', '')
-                                if parsers.POMERANIA_REGEX.search(c_name):
-                                    city = c_name
-                            org = item.get('hiringOrganization')
-                            if org and isinstance(org, dict):
-                                company = org.get('name', company)
-                    except: pass
+                
+            try:
+                state_data = json.loads(script.string)
+            except Exception as e:
+                logger.error(f"Error parsing NFJ serverApp-state: {e}")
+                continue
+                
+            postings = []
+            for k, v in state_data.items():
+                if isinstance(v, dict) and 'postings' in v and isinstance(v['postings'], list):
+                    postings = v['postings']
+                    break
                     
-            # Check offer header elements (NOT the entire page)
-            header_node = soup.find(attrs={'data-cy': 'job-header'}) or soup.find(class_=lambda c: c and 'posting-header' in str(c))
-            if header_node:
-                h_text = header_node.get_text(separator=' ')
-                if parsers.REMOTE_REGEX.search(h_text) or 'zdaln' in h_text.lower():
-                    is_remote = True
-                m_city = parsers.CITY_REGEX.search(h_text)
-                if m_city:
-                    city = m_city.group(0).title()
-            else:
-                # Check near h1
-                h1_parent = title_node.find_parent('div') if title_node else None
-                if h1_parent:
-                    hp_text = h1_parent.get_text(separator=' ')
-                    if parsers.REMOTE_REGEX.search(hp_text) or 'zdaln' in hp_text.lower():
-                        is_remote = True
-                    m_city = parsers.CITY_REGEX.search(hp_text)
-                    if m_city:
-                        city = m_city.group(0).title()
-                        
-            main_node = soup.find('main') or soup
-            main_text = main_node.get_text(separator=' ')
+            logger.info(f"Found {len(postings)} raw postings on {list_url}")
             
-            if not is_remote and not city:
-                logger.info(f"  REJECTED (NFJ) location: {title}")
-                record_rejected_other("NFJ", title, "Location")
-                continue
+            for p in postings:
+                slug = (p.get('url') or '').strip()
+                job_url = f"https://nofluffjobs.com/pl/job/{slug}" if slug else ""
+                if not job_url or job_url in seen_urls:
+                    continue
+                seen_urls.add(job_url)
                 
-            # Check contract
-            if not parsers.CONTRACT_REGEX.search(main_text):
-                logger.info(f"  REJECTED (NFJ) contract: {title}")
-                record_rejected_other("NFJ", title, "Contract")
-                continue
+                title = (p.get('title') or '').strip()
+                company = (p.get('name') or 'No Fluff Jobs').strip()
+                record_scanned("NFJ", title or job_url)
                 
-            # Check automation tools in requirements (Polish & English headers)
-            has_auto_tools = False
-            for sec_kw in ['wymagania', 'oczekujemy', 'requirements', 'what you need', "what we're looking for", 'must have', 'expected technologies']:
-                sec_el = soup.find(string=lambda s, kw=sec_kw: s and kw in s.lower())
-                if sec_el:
-                    parent = sec_el.find_parent('section') or sec_el.find_parent('div')
-                    if parent:
-                        p_text = parent.get_text(separator=' ')
-                        if parsers.AUTOMATION_TOOLS_REGEX.search(p_text):
-                            has_auto_tools = True
-                            break
-                            
-            if not has_auto_tools:
-                req_container = soup.find(attrs={'data-cy': 'requirements'}) or soup.find(class_=lambda c: c and 'requirements' in str(c).lower())
-                if req_container:
-                    if parsers.AUTOMATION_TOOLS_REGEX.search(req_container.get_text(separator=' ')):
+                # 1. Title validation (Manual QA only)
+                if not parsers.is_title_valid(title):
+                    logger.info(f"  REJECTED (NFJ) title: {title}")
+                    if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+                        record_rejected_automation("NFJ", title)
+                    else:
+                        record_rejected_other("NFJ", title, "Title")
+                    continue
+                    
+                # 2. Automation tools in requirements / technology
+                tiles = p.get('tiles', {}).get('values', [])
+                req_skills = [t.get('value', '') for t in tiles if isinstance(t, dict) and t.get('type') != 'jobLanguage']
+                tech = p.get('technology', '')
+                if tech:
+                    req_skills.append(tech)
+                
+                has_auto_tools = False
+                for r in req_skills:
+                    if parsers.AUTOMATION_TOOLS_REGEX.search(r):
                         has_auto_tools = True
-                        
-            if has_auto_tools:
-                logger.info(f"  REJECTED (NFJ) automation tools: {title}")
-                record_rejected_automation("NFJ", title)
-                continue
+                        break
+                if has_auto_tools:
+                    logger.info(f"  REJECTED (NFJ) automation tools: {title}")
+                    record_rejected_automation("NFJ", title)
+                    continue
+                    
+                # 3. Location validation
+                loc = p.get('location', {})
+                places = loc.get('places', []) if isinstance(loc, dict) else []
+                is_remote = p.get('fullyRemote', False) or (loc.get('fullyRemote', False) if isinstance(loc, dict) else False)
                 
-            city_display = "Remote" if is_remote and not city else (f"{city} / Remote" if is_remote and city else city)
-            
-            jobs.append({
-                'title': title,
-                'url': url,
-                'company': company,
-                'source': 'NFJ',
-                'city': city_display,
-                'pay': parsers.extract_nfj_salary(soup),
-                'published_at': parsers.extract_published_date(soup, main_text)
-            })
-            record_accepted("NFJ", title)
-            logger.info(f"  ACCEPTED (NFJ): {title} @ {company}")
-            
-        except Exception as e:
-            logger.error(f"Error scraping NFJ {url}: {e}")
-            
-    page.close()
+                city_names = [pl.get('city', '') for pl in places if isinstance(pl, dict) and pl.get('city')]
+                is_hybrid = not is_remote and len(places) > 0
+                
+                if not parsers.is_location_valid(is_remote, is_hybrid, city_names):
+                    logger.info(f"  REJECTED (NFJ) location: {title}")
+                    record_rejected_other("NFJ", title, "Location")
+                    continue
+                    
+                # Format city display
+                pomerania_city = ""
+                for c in city_names:
+                    if parsers.POMERANIA_REGEX.search(c):
+                        pomerania_city = c
+                        break
+                        
+                if is_remote and pomerania_city:
+                    city_display = f"{pomerania_city} / Remote"
+                elif is_remote:
+                    city_display = "Remote"
+                elif pomerania_city:
+                    city_display = pomerania_city
+                else:
+                    city_display = city_names[0] if city_names else "Remote"
+                    
+                # 4. Salary formatting
+                sal = p.get('salary', {})
+                pay_str = "Not given"
+                if isinstance(sal, dict) and sal.get('from') and sal.get('to'):
+                    period = sal.get('period', 'Month')
+                    period_str = "godz." if period.lower() == 'hour' else ("dzień" if period.lower() == 'day' else "m-c")
+                    curr = sal.get('currency', 'PLN')
+                    pay_str = f"{sal.get('from')} - {sal.get('to')} {curr} / {period_str}"
+                    
+                # 5. Published / renewed date
+                ts = p.get('renewed') or p.get('posted')
+                pub_date = ""
+                if ts:
+                    try:
+                        pub_date = datetime.fromtimestamp(ts / 1000).strftime('%Y-%m-%d')
+                    except Exception:
+                        pass
+                        
+                stack_tags = ", ".join(parsers.extract_tech_stack(title, max_tags=9, portal_skills=req_skills))
+                job_entry = {
+                    'title': title,
+                    'url': job_url,
+                    'company': company,
+                    'source': 'NFJ',
+                    'city': city_display,
+                    'pay': pay_str,
+                    'published_at': pub_date,
+                    'tech_stack': stack_tags
+                }
+                jobs.append(job_entry)
+                record_accepted("NFJ", title)
+                logger.info(f"  ACCEPTED (NFJ): {title} @ {company} ({city_display})")
+                
+    finally:
+        if page:
+            try:
+                page.close()
+            except Exception:
+                pass
+        if context:
+            try:
+                context.close()
+            except Exception:
+                pass
+                
     return jobs
 
 
 def scrape_pracuj(browser, deep=False):
-    logger.info("Scraping Pracuj.pl...")
+    logger.info(f"Scraping Pracuj.pl (deep={deep})...")
     update_progress("Pracuj", "", "Scanning Pracuj.pl listings...")
     jobs = []
-    page = browser.new_page()
-    max_urls = 50 if deep else 15
     
-    # Two searches: Tricity area + Remote
-    all_urls = []
-    all_urls += get_job_urls(page, "https://it.pracuj.pl/praca/tester;kw/gdansk,gdynia,sopot;wp?rd=0", ",oferta,", "", max_urls)
-    all_urls += get_job_urls(page, "https://it.pracuj.pl/praca/qa;kw/gdansk,gdynia,sopot;wp?rd=0", ",oferta,", "", max_urls)
-    all_urls += get_job_urls(page, "https://it.pracuj.pl/praca/tester;kw?cc=5015001&rd=0", ",oferta,", "", max_urls)
-    all_urls += get_job_urls(page, "https://it.pracuj.pl/praca/qa;kw?cc=5015001&rd=0", ",oferta,", "", max_urls)
+    # Base queries: Pomerania local + Remote
+    base_queries = [
+        # Pomerania / Tricity local
+        ("https://it.pracuj.pl/praca/tester;kw/trojmiasto;wp?rd=30", 1),
+        ("https://it.pracuj.pl/praca/qa;kw/trojmiasto;wp?rd=30", 1),
+        ("https://www.pracuj.pl/praca/tester;kw/trojmiasto;wp?rd=30", 1),
+        ("https://www.pracuj.pl/praca/tester%20oprogramowania;kw/trojmiasto;wp?rd=30", 1),
+        # Nationwide Remote
+        ("https://it.pracuj.pl/praca/tester;kw/praca%20zdalna;wm,home-office", 2 if not deep else 3),
+        ("https://it.pracuj.pl/praca/qa;kw/praca%20zdalna;wm,home-office", 2 if not deep else 3),
+        ("https://www.pracuj.pl/praca/tester;kw/praca%20zdalna;wm,home-office", 2 if not deep else 3),
+    ]
+    if deep:
+        base_queries.extend([
+            # Deep Pomerania
+            ("https://it.pracuj.pl/praca/tester%20manualny;kw/trojmiasto;wp?rd=30", 2),
+            ("https://it.pracuj.pl/praca/quality%20assurance;kw/trojmiasto;wp?rd=30", 2),
+            ("https://it.pracuj.pl/praca/test;kw/trojmiasto;wp?rd=30", 2),
+            ("https://www.pracuj.pl/praca/tester%20manualny;kw/trojmiasto;wp?rd=30", 2),
+            # Deep Remote
+            ("https://it.pracuj.pl/praca/tester%20manualny;kw/praca%20zdalna;wm,home-office", 3),
+            ("https://it.pracuj.pl/praca/quality%20assurance;kw/praca%20zdalna;wm,home-office", 3),
+            ("https://it.pracuj.pl/praca/testy%20manualne;kw/praca%20zdalna;wm,home-office", 3),
+            ("https://it.pracuj.pl/praca/test;kw/praca%20zdalna;wm,home-office", 2),
+            ("https://www.pracuj.pl/praca/tester%20oprogramowania;kw/praca%20zdalna;wm,home-office", 3),
+            ("https://www.pracuj.pl/praca/tester%20manualny;kw/praca%20zdalna;wm,home-office", 3),
+            ("https://www.pracuj.pl/praca/specjalista%20ds.%20test%C3%B3w;kw/praca%20zdalna;wm,home-office", 2),
+        ])
     
-    unique_urls = list(set(all_urls))
-    logger.info(f"Pracuj total unique URLs to visit: {len(unique_urls)}")
-    page.close()
+    seen_urls = set()
     
-    for url in unique_urls:
-        job_page = browser.new_page()
-        try:
-            job_page.goto(url, wait_until="domcontentloaded", timeout=25000)
-            job_page.wait_for_timeout(2000)
-            dismiss_cookie_consent(job_page)
-            
-            # Wait for the SPA to render the job title
-            try:
-                job_page.wait_for_selector('[data-test="text-positionName"]', timeout=8000)
-            except:
-                logger.info(f"  SKIPPED (Pracuj): SPA did not render for {url[:60]}...")
-                job_page.close()
-                continue
-            
-            job_page.wait_for_timeout(500)
-            soup = BeautifulSoup(job_page.content(), 'html.parser')
-            
-            # Use Pracuj's data-test attributes for reliable extraction
-            title_node = soup.find(attrs={'data-test': 'text-positionName'})
-            title = title_node.get_text(strip=True) if title_node else ''
-            record_scanned("Pracuj", title or url)
-            
-            if not title or title == 'www.pracuj.pl':
-                logger.info(f"  SKIPPED (Pracuj): No valid title for {url[:60]}...")
-                job_page.close()
-                continue
-            
-            company_node = soup.find(attrs={'data-test': 'text-employerName'})
-            company = company_node.get_text(strip=True) if company_node else 'Unknown Company'
-            for suffix in ['About the company', 'O firmie']:
-                company = company.replace(suffix, '').strip()
-            
-            text_content = soup.get_text(separator=' ', strip=True)
-            
-            # Title filter
-            if not parsers.is_title_valid(title):
-                logger.info(f"  REJECTED (Pracuj) title: {title}")
-                if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
-                    record_rejected_automation("Pracuj", title)
-                else:
-                    record_rejected_other("Pracuj", title, "Title")
-                job_page.close()
-                continue
-            
-            # Extract location strictly from offer header & workplace elements (not bottom recommendations)
-            loc_node = soup.find(attrs={'data-test': 'text-workplaceAddress'}) or soup.find(attrs={'data-test': 'sections-benefit-workplaces'}) or soup.find(attrs={'data-test': 'section-benefit-workplaces'})
-            loc_text = loc_node.get_text(separator=' ') if loc_node else ''
-            header_node = soup.find(attrs={'data-test': 'section-offer-header'}) or soup.find(attrs={'data-test': 'section-positionAndCompany'}) or soup.find('h1')
-            h_parent = header_node.find_parent('section') or header_node.find_parent('div') if header_node else None
-            h_text = h_parent.get_text(separator=' ') if h_parent else ''
-            combined_loc_text = f"{loc_text} {h_text}".strip()
-            
-            is_remote = bool(parsers.REMOTE_REGEX.search(combined_loc_text)) or 'praca zdalna' in combined_loc_text.lower()
-            has_tricity = bool(parsers.POMERANIA_REGEX.search(combined_loc_text))
-            
-            # Location filter
-            if not is_remote and not has_tricity:
-                logger.info(f"  REJECTED (Pracuj) location: {title}")
-                record_rejected_other("Pracuj", title, "Location")
-                job_page.close()
-                continue
-            
-            # Contract filter
-            if not parsers.CONTRACT_REGEX.search(text_content):
-                logger.info(f"  REJECTED (Pracuj) contract: {title}")
-                record_rejected_other("Pracuj", title, "Contract")
-                job_page.close()
-                continue
-            
-            # Automation tools check — scan tech stack and requirements sections
-            rejected_automation = False
-            # Check Pracuj data-test attributes for expected technologies
-            tech_expected = soup.find(attrs={'data-test': 'section-technologies-expected'}) or soup.find(attrs={'data-test': 'section-requirements-expected'})
-            if tech_expected and parsers.AUTOMATION_TOOLS_REGEX.search(tech_expected.get_text(separator=' ')):
-                rejected_automation = True
+    for base_url, max_pages in base_queries:
+        for page_num in range(1, max_pages + 1):
+            if page_num == 1:
+                q_url = base_url
+            else:
+                sep = "&" if "?" in base_url else "?"
+                q_url = f"{base_url}{sep}pn={page_num}"
                 
-            if not rejected_automation:
-                for section_kw in ['requirements', 'wymagania', 'oczekujemy', 'our requirements', 'tech stack', 'technology', 'narzędzia', 'tools']:
-                    section_el = soup.find(string=lambda s, kw=section_kw: s and kw in s.lower())
-                    if section_el:
-                        parent = section_el.find_parent('section') or section_el.find_parent('div')
-                        if parent:
-                            section_text = parent.get_text(separator=' ')
-                            if parsers.AUTOMATION_TOOLS_REGEX.search(section_text):
-                                rejected_automation = True
-                                break
+            context = create_stealth_context(browser)
+            page = context.new_page()
+            try:
+                page.goto(q_url, wait_until="domcontentloaded", timeout=25000)
+                page.wait_for_timeout(1500)
+                dismiss_cookie_consent(page)
+                
+                soup = BeautifulSoup(page.content(), "html.parser")
+                script = soup.find("script", id="__NEXT_DATA__")
+                if not script or not script.string:
+                    logger.info(f"  No __NEXT_DATA__ found for {q_url}")
+                    break
+                    
+                data = json.loads(script.string)
+                queries = data.get("props", {}).get("pageProps", {}).get("dehydratedState", {}).get("queries", [])
+                offers_on_page = 0
+                for q in queries:
+                    if q.get("queryKey", [])[:1] == ["jobOffers"]:
+                        grouped = q.get("state", {}).get("data", {}).get("groupedOffers", [])
+                        offers_on_page = len(grouped)
+                        logger.info(f"Pracuj found {offers_on_page} offers on {q_url}")
+                        for g in grouped:
+                            title = g.get("jobTitle", "").strip()
+                            company = g.get("companyName", "Unknown Company").strip()
+                            for suffix in ['About the company', 'O firmie']:
+                                company = company.replace(suffix, '').strip()
                                 
-            if rejected_automation:
-                logger.info(f"  REJECTED (Pracuj) automation tools: {title}")
-                record_rejected_automation("Pracuj", title)
-                job_page.close()
-                continue
-            
-            # Clean city display
-            m_city = parsers.CITY_REGEX.search(combined_loc_text)
-            city_name = m_city.group(0).title() if m_city else ""
-            city_display = "Remote" if is_remote and not city_name else (f"{city_name} / Remote" if is_remote and city_name else city_name)
-            
-            jobs.append({
-                'title': title,
-                'url': url,
-                'company': company,
-                'source': 'Pracuj',
-                'city': city_display,
-                'pay': parsers.extract_pracuj_salary(soup),
-                'published_at': parsers.extract_published_date(soup, text_content)
-            })
-            record_accepted("Pracuj", title)
-            logger.info(f"  ACCEPTED (Pracuj): {title} @ {company}")
-            
-        except Exception as e:
-            logger.error(f"Error scraping Pracuj {url[:60]}...: {e}")
-        finally:
-            job_page.close()
-    
+                            sub_offers = g.get("offers", [{}])
+                            first_sub = sub_offers[0] if sub_offers else {}
+                            job_url = first_sub.get("offerAbsoluteUri", "").strip()
+                            workplace = first_sub.get("displayWorkplace", "").strip()
+                            
+                            if not job_url or job_url in seen_urls:
+                                continue
+                            seen_urls.add(job_url)
+                            
+                            record_scanned("Pracuj", title or job_url)
+                            
+                            if not title:
+                                continue
+                                
+                            # 1. Title filter
+                            if not parsers.is_title_valid(title):
+                                logger.info(f"  REJECTED (Pracuj) title: {title}")
+                                if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+                                    record_rejected_automation("Pracuj", title)
+                                else:
+                                    record_rejected_other("Pracuj", title, "Title")
+                                continue
+                                
+                            # 2. Automation tech filter (unless title explicitly specifies manual)
+                            is_explicitly_manual = bool(re.search(r'(?i)\b(manual\w*|testy\s*manualne)\b', title))
+                            tech_list = g.get("technologies", [])
+                            tech_text = " ".join([str(t) for t in tech_list])
+                            if not is_explicitly_manual and parsers.AUTOMATION_TOOLS_REGEX.search(tech_text):
+                                logger.info(f"  REJECTED (Pracuj) automation tech: {title}")
+                                record_rejected_automation("Pracuj", title)
+                                continue
+                                
+                            # 3. Location filter
+                            work_modes = g.get("workModes", [])
+                            is_remote = g.get("isRemoteWorkAllowed", False) or any(
+                                (isinstance(m, dict) and m.get("code") == "home-office") or "home-office" in str(m) or "zdalna" in str(m).lower()
+                                for m in work_modes
+                            )
+                            has_tricity = bool(parsers.POMERANIA_REGEX.search(workplace))
+                            
+                            if not is_remote and not has_tricity:
+                                logger.info(f"  REJECTED (Pracuj) location: {title} ({workplace})")
+                                record_rejected_other("Pracuj", title, "Location")
+                                continue
+                                
+                            # 4. Contract filter
+                            contracts = [c.get("name", "") if isinstance(c, dict) else str(c) for c in g.get("typesOfContract", [])]
+                            contract_str = " / ".join([c for c in contracts if c]) if contracts else "B2B / UoP"
+                            if contracts and not parsers.CONTRACT_REGEX.search(contract_str):
+                                logger.info(f"  REJECTED (Pracuj) contract: {title} ({contract_str})")
+                                record_rejected_other("Pracuj", title, "Contract")
+                                continue
+                                
+                            # Format city
+                            if is_remote and not has_tricity:
+                                city_display = "Remote"
+                            elif is_remote and has_tricity:
+                                city_display = f"{workplace} / Remote" if workplace else "Remote"
+                            else:
+                                city_display = workplace or "Gdańsk"
+                                
+                            # Salary & publication date
+                            salary = g.get("salaryDisplayText") or "Not disclosed"
+                            pub_iso = g.get("lastPublicated") or g.get("initialPublicated") or ""
+                            pub_date = pub_iso[:10] if pub_iso else ""
+                            stack_tags = ", ".join(parsers.extract_tech_stack(title, max_tags=9, portal_skills=[str(t) for t in (tech_list or []) if t]))
+                            
+                            jobs.append({
+                                'title': title,
+                                'url': job_url,
+                                'company': company,
+                                'source': 'Pracuj',
+                                'city': city_display,
+                                'pay': salary,
+                                'published_at': pub_date,
+                                'tech_stack': stack_tags
+                            })
+                            record_accepted("Pracuj", title)
+                            logger.info(f"  ACCEPTED (Pracuj): {title} @ {company}")
+                            
+                if offers_on_page == 0:
+                    break
+            except Exception as e:
+                logger.error(f"Error scraping Pracuj query {q_url}: {e}")
+            finally:
+                context.close()
+                time.sleep(1.0)
+                
     return jobs
 
 
@@ -593,179 +837,149 @@ def scrape_protocol(browser, deep=False):
     logger.info("Scraping theprotocol.it...")
     update_progress("Protocol", "", "Scanning theprotocol.it listings...")
     jobs = []
-    context = create_stealth_context(browser)
-    page = context.new_page()
-    max_urls = 50 if deep else 15
-    all_urls = []
-    base = "https://theprotocol.it/filtry"
     
-    # 1. Targeted keyword and category searches
     search_queries = [
-        f"{base}/testing;t",
-        f"{base}/tester;kw",
-        f"{base}/qa;kw",
-        f"{base}/testing;t/praca-zdalna;wm",
-        f"{base}/testing;t/gdansk;wp",
+        "https://theprotocol.it/filtry/qa-testing;sp?sort=date",
+        "https://theprotocol.it/filtry/qa-testing;sp/gdansk;wp?sort=date",
+        "https://theprotocol.it/filtry/qa-testing;sp/praca-zdalna;wm?sort=date"
     ]
     if deep:
         search_queries.extend([
-            f"{base}/tester%20manualny;kw",
-            f"{base}/quality%20assurance;kw",
-            f"{base}/testing;t/gdynia;wp",
-            f"{base}/testing;t/sopot;wp"
+            "https://theprotocol.it/filtry/qa-testing;sp?pageNumber=2&sort=date",
+            "https://theprotocol.it/filtry/qa-testing;sp/praca-zdalna;wm?pageNumber=2&sort=date",
+            "https://theprotocol.it/filtry/qa-testing;sp/gdansk;wp?pageNumber=2&sort=date",
+            "https://theprotocol.it/filtry/tester;kw?sort=date",
+            "https://theprotocol.it/filtry/qa;kw?sort=date"
         ])
-    for s_url in search_queries:
-        all_urls += get_job_urls(page, s_url, "szczegoly", "https://theprotocol.it", max_urls)
-        page.wait_for_timeout(1000)
-        
-    unique_urls = list(dict.fromkeys(all_urls))
-    logger.info(f"Protocol total unique URLs to visit: {len(unique_urls)}")
     
-    for url in unique_urls:
+    seen_urls = set()
+    
+    for s_url in search_queries:
+        context = create_stealth_context(browser)
+        page = context.new_page()
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=25000)
-            page.wait_for_timeout(1500)
+            page.goto(s_url, wait_until="domcontentloaded", timeout=25000)
+            page.wait_for_timeout(2000)
             dismiss_cookie_consent(page)
             
-            # Check for Cloudflare / verification screen
-            if "just a moment" in page.title().lower() or "are you a human" in page.content().lower():
-                logger.info(f"  Cloudflare verification detected on {url[:60]}... waiting up to 6s...")
-                page.wait_for_timeout(6000)
-            
-            # Wait for Protocol to render
-            try:
-                page.wait_for_selector('h1', timeout=8000)
-            except:
-                logger.info(f"  SKIPPED (Protocol): Page did not render for {url[:60]}...")
+            soup = BeautifulSoup(page.content(), "html.parser")
+            script = soup.find("script", id="__NEXT_DATA__")
+            if not script or not script.string:
+                logger.info(f"  No __NEXT_DATA__ found for {s_url}")
                 continue
-            
-            page.wait_for_timeout(1000)
-            soup = BeautifulSoup(page.content(), 'html.parser')
-            
-            title_node = soup.find('h1')
-            title = title_node.get_text(strip=True) if title_node else ''
-            record_scanned("Protocol", title or url)
-            
-            if not title or 'theprotocol' in title.lower():
-                logger.info(f"  SKIPPED (Protocol): No valid title for {url[:60]}...")
-                continue
-            
-            # Company: try multiple selectors
-            company = 'Unknown Company'
-            for sel in ['[data-test="text-companyName"]', '[data-test="text-employer-name"]']:
-                node = soup.find(attrs={'data-test': sel.split('"')[1]})
-                if node:
-                    company = node.get_text(strip=True)
-                    break
-            
-            if company == 'Unknown Company':
-                # Fallback: look for company name near title or in specific sections
-                # theprotocol often has company name in a specific div or h2 below the title
-                employer_section = soup.find(string=lambda s: s and 'pracodawca' in s.lower()) if soup else None
-                if employer_section:
-                    parent = employer_section.find_parent('div')
-                    if parent:
-                        links = parent.find_all('a')
-                        for link in links:
-                            txt = link.get_text(strip=True)
-                            if txt and len(txt) > 2:
-                                company = txt
-                                break
                 
-                if company == 'Unknown Company':
-                    # Try finding company from breadcrumbs or any h2 near top
-                    h2s = soup.find_all('h2')
-                    for h2 in h2s[:3]:
-                        txt = h2.get_text(strip=True)
-                        if txt and 'test' not in txt.lower() and 'qa' not in txt.lower() and len(txt) < 60:
-                            company = txt
-                            break
+            data = json.loads(script.string)
+            offers_resp = data.get("props", {}).get("pageProps", {}).get("offersResponse", {})
+            offers = offers_resp.get("offers", [])
+            logger.info(f"Protocol found {len(offers)} offers on {s_url}")
             
-            # Clean up company name
-            for prefix in ['Company:', 'Firma:', 'Pracodawca:']:
-                if company.startswith(prefix):
-                    company = company[len(prefix):].strip()
-            
-            text_content = soup.get_text(separator=' ', strip=True)
-            
-            # Title filter
-            if not parsers.is_title_valid(title):
-                logger.info(f"  REJECTED (Protocol) title: {title}")
-                if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+            for o in offers:
+                title = o.get("title", "").strip()
+                company = o.get("employer", "Unknown Company").strip()
+                url_name = o.get("offerUrlName", "")
+                job_url = f"https://theprotocol.it/szczegoly/praca/{url_name}" if url_name else ""
+                
+                if not job_url or job_url in seen_urls:
+                    continue
+                seen_urls.add(job_url)
+                
+                record_scanned("Protocol", title or job_url)
+                
+                if not title:
+                    continue
+                    
+                # 1. Title validation
+                if not parsers.is_title_valid(title):
+                    logger.info(f"  REJECTED (Protocol) title: {title}")
+                    if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+                        record_rejected_automation("Protocol", title)
+                    else:
+                        record_rejected_other("Protocol", title, "Title")
+                    continue
+                    
+                # 2. Technologies / automation check
+                techs = o.get("technologies", [])
+                tech_str = " ".join([str(t) for t in techs])
+                if parsers.AUTOMATION_TOOLS_REGEX.search(tech_str):
+                    logger.info(f"  REJECTED (Protocol) automation tech: {title}")
                     record_rejected_automation("Protocol", title)
-                else:
-                    record_rejected_other("Protocol", title, "Title")
-                continue
-            
-            # Location filter - use targeted Protocol workModes & location tags
-            loc_modes = soup.find(attrs={'data-test': 'text-workModes'})
-            loc_place = soup.find(attrs={'data-test': 'text-primaryLocation'}) or soup.find(attrs={'data-test': 'text-workplaceAddress'})
-            modes_text = loc_modes.get_text(separator=' ') if loc_modes else ''
-            place_text = loc_place.get_text(separator=' ') if loc_place else ''
-            loc_combined = f"{modes_text} {place_text}"
-            
-            is_remote = bool(parsers.REMOTE_REGEX.search(loc_combined)) or 'zdaln' in loc_combined.lower()
-            has_tricity = bool(parsers.POMERANIA_REGEX.search(loc_combined))
-            
-            # If not in specific tags, check offer header near title
-            if not is_remote and not has_tricity and title_node:
-                h_parent = title_node.find_parent('div')
-                if h_parent:
-                    hp_text = h_parent.get_text(separator=' ')
-                    if parsers.REMOTE_REGEX.search(hp_text) or 'zdaln' in hp_text.lower():
-                        is_remote = True
-                    if parsers.POMERANIA_REGEX.search(hp_text):
-                        has_tricity = True
-                        loc_combined += f" {hp_text}"
-            
-            if not is_remote and not has_tricity:
-                logger.info(f"  REJECTED (Protocol) location: {title}")
-                record_rejected_other("Protocol", title, "Location")
-                continue
-            
-            # Contract filter
-            if not parsers.CONTRACT_REGEX.search(text_content):
-                logger.info(f"  REJECTED (Protocol) contract: {title}")
-                record_rejected_other("Protocol", title, "Contract")
-                continue
-            
-            # Automation tools in must-have requirements or expected technologies
-            tech_expected = soup.find(attrs={'data-test': 'section-technologies-expected'}) or soup.find(attrs={'data-test': 'section-technologies-required'})
-            if tech_expected and parsers.AUTOMATION_TOOLS_REGEX.search(tech_expected.get_text(separator=' ')):
-                logger.info(f"  REJECTED (Protocol) automation tools: {title}")
-                record_rejected_automation("Protocol", title)
-                continue
+                    continue
+                    
+                # 3. Location filter
+                work_modes = [str(m).lower() for m in o.get("workModes", [])]
+                is_remote = any(m in ["remote", "zdalna", "home-office"] for m in work_modes)
+                workplaces = o.get("workplace", [])
+                has_tricity = any(parsers.POMERANIA_REGEX.search(wp.get("city", "") or wp.get("location", "") or "") for wp in workplaces)
                 
-            oczekujemy = soup.find(string=lambda s: s and s.strip().lower() in ['oczekujemy', 'wymagania', 'must have', 'requirements'])
-            if oczekujemy:
-                parent = oczekujemy.find_parent('div') or oczekujemy.find_parent('section')
-                if parent:
-                    req_text = parent.get_text(separator=' ')
-                    if parsers.AUTOMATION_TOOLS_REGEX.search(req_text):
-                        logger.info(f"  REJECTED (Protocol) automation tools: {title}")
-                        continue
-            
-            # Clean city
-            m_city = parsers.CITY_REGEX.search(loc_combined)
-            city_name = m_city.group(0).title() if m_city else ""
-            city_display = "Remote" if is_remote and not city_name else (f"{city_name} / Remote" if is_remote and city_name else city_name)
-            
-            jobs.append({
-                'title': title,
-                'url': url,
-                'company': company,
-                'source': 'Protocol',
-                'city': city_display,
-                'pay': parsers.extract_protocol_salary(soup),
-                'published_at': parsers.extract_published_date(soup, text_content)
-            })
-            logger.info(f"  ACCEPTED (Protocol): {title} @ {company}")
-            
+                if not is_remote and not has_tricity:
+                    logger.info(f"  REJECTED (Protocol) location: {title}")
+                    record_rejected_other("Protocol", title, "Location")
+                    continue
+                    
+                # 4. Salary extraction
+                sal_str = "Not disclosed"
+                for toc in (o.get("typesOfContracts") or []):
+                    sal = toc.get("salary")
+                    if sal:
+                        f = sal.get("from")
+                        t = sal.get("to")
+                        curr = sal.get("currencySymbol") or "zł"
+                        unit = sal.get("timeUnit", {}).get("shortForm") or "mies."
+                        kind = sal.get("kindName") or ""
+                        if f and t:
+                            sal_str = f"{f} - {t} {curr} {kind} / {unit}".strip()
+                        elif t:
+                            sal_str = f"do {t} {curr} {kind} / {unit}".strip()
+                        elif f:
+                            sal_str = f"od {f} {curr} {kind} / {unit}".strip()
+                        break
+                        
+                if sal_str == "Not disclosed" and o.get("salary"):
+                    sal = o.get("salary")
+                    f = sal.get("from")
+                    t = sal.get("to")
+                    curr = sal.get("currency") or "zł"
+                    unit = sal.get("timeUnit", {}).get("shortForm") or "mies."
+                    if f and t:
+                        sal_str = f"{f} - {t} {curr} / {unit}".strip()
+                    elif t:
+                        sal_str = f"do {t} {curr} / {unit}".strip()
+                    elif f:
+                        sal_str = f"od {f} {curr} / {unit}".strip()
+                        
+                # 5. City display
+                cities = [wp.get("city") or wp.get("location") for wp in workplaces if wp.get("city") or wp.get("location")]
+                primary_city = cities[0] if cities else ""
+                if is_remote and not has_tricity:
+                    city_display = "Remote"
+                elif is_remote and has_tricity:
+                    city_display = f"{primary_city} / Remote" if primary_city else "Remote"
+                else:
+                    city_display = primary_city or "Gdańsk"
+                    
+                # 6. Date
+                pub_iso = o.get("publicationDateUtc", "")
+                pub_date = pub_iso[:10] if pub_iso else ""
+                stack_tags = ", ".join(parsers.extract_tech_stack(title, max_tags=9, portal_skills=[str(t) for t in (techs or []) if t]))
+                
+                jobs.append({
+                    'title': title,
+                    'url': job_url,
+                    'company': company,
+                    'source': 'Protocol',
+                    'city': city_display,
+                    'pay': sal_str,
+                    'published_at': pub_date,
+                    'tech_stack': stack_tags
+                })
+                record_accepted("Protocol", title)
+                logger.info(f"  ACCEPTED (Protocol): {title} @ {company}")
         except Exception as e:
-            logger.error(f"Error scraping Protocol {url[:60]}...: {e}")
+            logger.error(f"Error scraping Protocol query {s_url}: {e}")
+        finally:
+            context.close()
+            time.sleep(1.5)
             
-    page.close()
-    context.close()
     return jobs
 
 
@@ -773,7 +987,8 @@ def scrape_bulldogjob(browser, deep=False):
     logger.info("Scraping Bulldogjob...")
     update_progress("Bulldog", "", "Scanning Bulldogjob listings...")
     jobs = []
-    page = browser.new_page()
+    context = create_stealth_context(browser)
+    page = context.new_page()
     max_pages = 3 if deep else 1
     
     all_urls = []
@@ -787,8 +1002,8 @@ def scrape_bulldogjob(browser, deep=False):
         for pg in range(1, max_pages + 1):
             url = f"{base}?page={pg}" if pg > 1 else base
             try:
-                page.goto(url, wait_until="domcontentloaded", timeout=25000)
-                page.wait_for_timeout(1500)
+                page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                page.wait_for_timeout(1000)
                 dismiss_cookie_consent(page)
                 soup = BeautifulSoup(page.content(), 'html.parser')
                 for a in soup.find_all('a', href=True):
@@ -804,10 +1019,26 @@ def scrape_bulldogjob(browser, deep=False):
     logger.info(f"Bulldogjob total unique URLs to visit: {len(all_urls)}")
     
     for url in all_urls:
-        job_page = browser.new_page()
+        # Fast pre-filter by URL slug before navigating
+        slug = url.split('/companies/jobs/')[-1].lower()
+        if any(kw in slug for kw in [
+            'automation', 'automatyz', 'sdet', 'developer', 'programista',
+            'architect', 'devops', 'sysadmin', 'penetration', 'pentest',
+            'performance', 'wydajnosc', 'release-manager', 'intern', 'staz',
+            'trener', 'trainer', 'python', 'java', 'c-sharp'
+        ]):
+            record_scanned("Bulldog", url)
+            if any(kw in slug for kw in ['automation', 'automatyz', 'sdet', 'python', 'java', 'c-sharp']):
+                record_rejected_automation("Bulldog", slug)
+            else:
+                record_rejected_other("Bulldog", slug, "Title")
+            logger.info(f"  REJECTED (Bulldog) slug: {slug}")
+            continue
+
+        job_page = context.new_page()
         try:
-            job_page.goto(url, wait_until="domcontentloaded", timeout=25000)
-            job_page.wait_for_timeout(1500)
+            job_page.goto(url, wait_until="domcontentloaded", timeout=15000)
+            job_page.wait_for_timeout(1000)
             dismiss_cookie_consent(job_page)
             
             soup = BeautifulSoup(job_page.content(), 'html.parser')
@@ -944,8 +1175,19 @@ def scrape_bulldogjob(browser, deep=False):
             if pub_date:
                 pub_date = parsers.format_date_str(str(pub_date))
                 
-            city_display = "Remote" if is_remote and not city else (f"{city} / Remote" if is_remote and city else city)
+            if is_hybrid:
+                city_display = f"{city} (Hybrid)"
+            elif is_office:
+                city_display = f"{city} (Office)"
+            elif is_remote and city:
+                city_display = f"{city} / Remote"
+            elif is_remote:
+                city_display = "Remote"
+            else:
+                city_display = city
             
+            portal_skills = parsers.extract_portal_required_skills(soup, 'Bulldog')
+            stack_tags = ", ".join(parsers.extract_tech_stack(f"{title} {desc}", max_tags=9, portal_skills=portal_skills))
             jobs.append({
                 'title': title,
                 'url': url,
@@ -953,7 +1195,8 @@ def scrape_bulldogjob(browser, deep=False):
                 'source': 'Bulldog',
                 'city': city_display,
                 'pay': pay,
-                'published_at': pub_date
+                'published_at': pub_date,
+                'tech_stack': stack_tags
             })
             record_accepted("Bulldog", title)
             logger.info(f"  ACCEPTED (Bulldog): {title} @ {company} | {city_display} | {pay}")
@@ -963,13 +1206,15 @@ def scrape_bulldogjob(browser, deep=False):
         finally:
             job_page.close()
             
+    context.close()
     return jobs
 
 
 def scrape_solidjobs(browser, deep=False):
     logger.info("Scraping Solid.jobs...")
     update_progress("Solid", "", "Scanning Solid.jobs listings...")
-    page = browser.new_page()
+    context = create_stealth_context(browser)
+    page = context.new_page()
     jobs = []
     
     search_queries = [
@@ -989,7 +1234,7 @@ def scrape_solidjobs(browser, deep=False):
     all_urls = []
     for query_url in search_queries:
         try:
-            page.goto(query_url, wait_until="networkidle", timeout=30000)
+            page.goto(query_url, wait_until="domcontentloaded", timeout=15000)
             page.wait_for_timeout(1000)
             dismiss_cookie_consent(page)
             
@@ -1007,10 +1252,29 @@ def scrape_solidjobs(browser, deep=False):
     logger.info(f"Solid.jobs total unique URLs to visit: {len(all_urls)}")
     
     for url in all_urls:
-        job_page = browser.new_page()
+        # Fast pre-filter by URL slug before navigating
+        slug = url.split('/offer/')[-1].lower()
+        if any(kw in slug for kw in [
+            'automation', 'automatyz', 'sdet', 'developer', 'programista',
+            'architect', 'devops', 'sysadmin', 'penetration', 'pentest',
+            'performance', 'wydajnosc', 'release-manager', 'intern', 'staz',
+            'trener', 'trainer', 'python', 'java', 'c-sharp'
+        ]):
+            record_scanned("Solid", url)
+            if any(kw in slug for kw in ['automation', 'automatyz', 'sdet', 'python', 'java', 'c-sharp']):
+                record_rejected_automation("Solid", slug)
+            else:
+                record_rejected_other("Solid", slug, "Title")
+            logger.info(f"  REJECTED (Solid) slug: {slug}")
+            continue
+
+        job_page = context.new_page()
         try:
-            job_page.goto(url, wait_until="networkidle", timeout=25000)
+            job_page.goto(url, wait_until="domcontentloaded", timeout=15000)
             job_page.wait_for_timeout(1000)
+            if '/offer-not-found' in job_page.url:
+                logger.info(f"  SKIPPED (Solid) expired/redirected offer: {url}")
+                continue
             dismiss_cookie_consent(job_page)
             
             soup = BeautifulSoup(job_page.content(), 'html.parser')
@@ -1037,38 +1301,49 @@ def scrape_solidjobs(browser, deep=False):
                     record_rejected_other("Solid", title, "Title")
                 continue
                 
+            hero = soup.find(class_='sj-offer-v2-hero-company')
+            hero_text = hero.get_text(separator=' | ', strip=True) if hero else ''
+            
             company = "Unknown"
-            if ld_data.get('hiringOrganization'):
+            if hero:
+                comp_lbl = hero.find('sj-icon-with-label', attrs={'iconname': 'fa-buildings'})
+                if comp_lbl:
+                    company = comp_lbl.get_text(strip=True)
+            if company == "Unknown" and ld_data.get('hiringOrganization'):
                 org = ld_data['hiringOrganization']
                 company = org.get('name', company) if isinstance(org, dict) else str(org)
                 
-            # Location check
-            is_remote = (ld_data.get('jobLocationType') == 'TELECOMMUTE')
+            # Location check: Parse hero badge cleanly
+            is_remote = (ld_data.get('jobLocationType') == 'TELECOMMUTE') or ('100% zdalnie' in hero_text.lower())
             city = ""
-            loc = ld_data.get('jobLocation')
-            if loc:
-                locs = loc if isinstance(loc, list) else [loc]
-                for item in locs:
-                    if isinstance(item, dict):
-                        addr = item.get('address') or {}
-                        c_name = (addr.get('addressLocality') or '') if isinstance(addr, dict) else ''
-                        if c_name and parsers.POMERANIA_REGEX.search(c_name):
-                            city = c_name
-                            break
-                            
-            text_content = soup.get_text(separator=' ', strip=True)
-            if not is_remote and (parsers.REMOTE_REGEX.search(text_content[:1500]) or 'zdalnie' in text_content[:1500].lower()):
-                is_remote = True
-            if not city and parsers.POMERANIA_REGEX.search(text_content[:1500]):
-                m = parsers.POMERANIA_REGEX.search(text_content[:1500])
-                city = m.group(0).title()
-                
-            if not is_remote and not city:
-                logger.info(f"  REJECTED (Solid) location: {title} @ {company}")
+            if hero:
+                loc_lbl = hero.find('sj-icon-with-label', attrs={'iconname': 'fa-location-dot'})
+                if loc_lbl:
+                    c_cand = loc_lbl.get_text(strip=True)
+                    if parsers.POMERANIA_REGEX.search(c_cand):
+                        city = c_cand
+                        
+            if not city:
+                loc = ld_data.get('jobLocation')
+                if loc:
+                    locs = loc if isinstance(loc, list) else [loc]
+                    for item in locs:
+                        if isinstance(item, dict):
+                            addr = item.get('address') or {}
+                            c_name = (addr.get('addressLocality') or '') if isinstance(addr, dict) else ''
+                            if c_name and parsers.POMERANIA_REGEX.search(c_name):
+                                city = c_name
+                                break
+                                
+            # If hybrid or on-site in non-Pomerania city, explicitly reject
+            is_non_pom_hybrid = ('hybrydowo' in hero_text.lower() or 'stacjonarnie' in hero_text.lower()) and not city and not is_remote
+            if is_non_pom_hybrid or (not is_remote and not city):
+                logger.info(f"  REJECTED (Solid) location: {title} @ {company} (hero: {hero_text})")
                 record_rejected_other("Solid", title, "Location")
                 continue
                 
             # Contract check
+            text_content = soup.get_text(separator=' ', strip=True)
             emp_type = str(ld_data.get('employmentType') or '')
             has_contract = bool(parsers.CONTRACT_REGEX.search(emp_type) or parsers.CONTRACT_REGEX.search(text_content))
             if not has_contract:
@@ -1136,8 +1411,19 @@ def scrape_solidjobs(browser, deep=False):
             if pub_date:
                 pub_date = parsers.format_date_str(str(pub_date))
                 
-            city_display = "Remote" if is_remote and not city else (f"{city} / Remote" if is_remote and city else city)
+            if is_hybrid:
+                city_display = f"{city} (Hybrid)"
+            elif is_office:
+                city_display = f"{city} (Office)"
+            elif is_remote and city:
+                city_display = f"{city} / Remote"
+            elif is_remote:
+                city_display = "Remote"
+            else:
+                city_display = city
             
+            portal_skills = parsers.extract_portal_required_skills(soup, 'Solid')
+            stack_tags = ", ".join(parsers.extract_tech_stack(f"{title} {desc}", max_tags=9, portal_skills=portal_skills))
             jobs.append({
                 'title': title,
                 'url': url,
@@ -1145,7 +1431,8 @@ def scrape_solidjobs(browser, deep=False):
                 'source': 'Solid',
                 'city': city_display,
                 'pay': pay,
-                'published_at': pub_date
+                'published_at': pub_date,
+                'tech_stack': stack_tags
             })
             record_accepted("Solid", title)
             logger.info(f"  ACCEPTED (Solid): {title} @ {company} | {city_display} | {pay}")
@@ -1155,13 +1442,15 @@ def scrape_solidjobs(browser, deep=False):
         finally:
             job_page.close()
             
+    context.close()
     return jobs
 
 
 def scrape_4programmers(browser, deep=False):
     logger.info("Scraping 4programmers...")
     update_progress("4prog", "", "Scanning 4programmers listings...")
-    page = browser.new_page()
+    context = create_stealth_context(browser)
+    page = context.new_page()
     jobs = []
     
     search_queries = [
@@ -1179,14 +1468,15 @@ def scrape_4programmers(browser, deep=False):
     all_urls = []
     for q_url in search_queries:
         try:
-            page.goto(q_url, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(1200)
+            page.goto(q_url, wait_until="domcontentloaded", timeout=15000)
+            page.wait_for_timeout(1000)
             dismiss_cookie_consent(page)
             
             soup = BeautifulSoup(page.content(), 'html.parser')
             for a in soup.find_all('a', href=True):
                 href = a['href']
-                if '/Praca/' in href and any(c.isdigit() for c in href):
+                path = href.replace('https://4programmers.net', '').replace('http://4programmers.net', '')
+                if re.search(r'/Praca/\d+-[\w-]+', path, re.IGNORECASE) and not any(x in path for x in ['/Oferta', '/Cennik']):
                     full_url = href if href.startswith('http') else f"https://4programmers.net{href}"
                     if full_url not in all_urls:
                         all_urls.append(full_url)
@@ -1197,15 +1487,34 @@ def scrape_4programmers(browser, deep=False):
     logger.info(f"4programmers total unique URLs to visit: {len(all_urls)}")
     
     for url in all_urls:
-        job_page = browser.new_page()
+        # Fast pre-filter by URL slug before navigating
+        slug = url.split('/Praca/')[-1].lower()
+        if any(kw in slug for kw in [
+            'automation', 'automatyz', 'sdet', 'developer', 'programista',
+            'architect', 'devops', 'sysadmin', 'penetration', 'pentest',
+            'performance', 'wydajnosc', 'release-manager', 'intern', 'staz',
+            'trener', 'trainer', 'python', 'java', 'c-sharp'
+        ]):
+            record_scanned("4prog", url)
+            if any(kw in slug for kw in ['automation', 'automatyz', 'sdet', 'python', 'java', 'c-sharp']):
+                record_rejected_automation("4prog", slug)
+            else:
+                record_rejected_other("4prog", slug, "Title")
+            logger.info(f"  REJECTED (4programmers) slug: {slug}")
+            continue
+
+        job_page = context.new_page()
         try:
-            job_page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            job_page.goto(url, wait_until="domcontentloaded", timeout=15000)
             job_page.wait_for_timeout(1000)
             dismiss_cookie_consent(job_page)
             
             soup = BeautifulSoup(job_page.content(), 'html.parser')
             h1 = soup.find('h1')
             title = h1.get_text(strip=True) if h1 else ''
+            if any(b in title.lower() for b in ['blocked', 'sorry', 'just a moment', 'attention required']):
+                logger.info(f"  SKIPPED (4programmers) WAF block: {title}")
+                continue
             record_scanned("4prog", title or url)
             
             if not title or not parsers.is_title_valid(title):
@@ -1267,8 +1576,18 @@ def scrape_4programmers(browser, deep=False):
             if m_pay:
                 pay = m_pay.group(0).strip()
                 
-            city_display = "Remote" if is_remote and not city else (f"{city} / Remote" if is_remote and city else city)
+            if is_hybrid:
+                city_display = f"{city} (Hybrid)"
+            elif is_office:
+                city_display = f"{city} (Office)"
+            elif is_remote and city:
+                city_display = f"{city} / Remote"
+            elif is_remote:
+                city_display = "Remote"
+            else:
+                city_display = city
             
+            stack_tags = ", ".join(parsers.extract_tech_stack(f"{title} {text_content}", max_tags=9))
             jobs.append({
                 'title': title,
                 'url': url,
@@ -1276,7 +1595,8 @@ def scrape_4programmers(browser, deep=False):
                 'source': '4programmers',
                 'city': city_display,
                 'pay': pay,
-                'published_at': ''
+                'published_at': '',
+                'tech_stack': stack_tags
             })
             record_accepted("4prog", title)
             logger.info(f"  ACCEPTED (4programmers): {title} @ {company} | {city_display} | {pay}")
@@ -1285,43 +1605,91 @@ def scrape_4programmers(browser, deep=False):
         finally:
             job_page.close()
             
+    context.close()
     return jobs
 
 
+def is_linkedin_cookie_valid(cookie_val: str) -> bool:
+    if not cookie_val:
+        return False
+    try:
+        chk = requests.get(
+            "https://www.linkedin.com/feed/",
+            cookies={'li_at': cookie_val},
+            allow_redirects=False,
+            headers={'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"},
+            timeout=5
+        )
+        return chk.status_code == 200
+    except Exception:
+        return False
+
+
 def scrape_linkedin(browser, deep=False):
-    logger.info("Scraping LinkedIn (guest mode)...")
+    import database
+    li_at = database.get_setting('linkedin_cookie_li_at', '').strip()
+    context = browser.new_context(
+        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        viewport={"width": 1280, "height": 900}
+    )
+    valid_cookie = is_linkedin_cookie_valid(li_at) if li_at else False
+    if valid_cookie:
+        logger.info("Scraping LinkedIn (authenticated session via verified li_at)...")
+        try:
+            context.add_cookies([{
+                'name': 'li_at',
+                'value': li_at,
+                'domain': '.linkedin.com',
+                'path': '/'
+            }])
+        except Exception as e:
+            logger.warning(f"Could not set li_at cookie: {e}")
+    else:
+        if li_at:
+            logger.warning("LinkedIn li_at cookie is expired or invalid (causes redirect loop). Using Guest Mode to prevent hangs.")
+        else:
+            logger.info("Scraping LinkedIn (guest mode)...")
+        
     update_progress("LinkedIn", "", "Scanning LinkedIn QA listings...")
-    page = browser.new_page()
     jobs = []
     
     search_queries = [
+        # 1. Pomerania Local queries (Gdańsk, Gdynia, Sopot/Tricity) prioritized first
+        ("https://www.linkedin.com/jobs/search?keywords=QA&location=Gda%C5%84sk&sortBy=DD", False),
+        ("https://www.linkedin.com/jobs/search?keywords=Tester&location=Gda%C5%84sk&sortBy=DD", False),
+        ("https://www.linkedin.com/jobs/search?keywords=QA&location=Gdynia&sortBy=DD", False),
+        ("https://www.linkedin.com/jobs/search?keywords=Tester&location=Gdynia&sortBy=DD", False),
+        ("https://www.linkedin.com/jobs/search?keywords=QA&location=Tr%C3%B3jmiasto&sortBy=DD", False),
+        ("https://www.linkedin.com/jobs/search?keywords=Tester&location=Tr%C3%B3jmiasto&sortBy=DD", False),
+        ("https://www.linkedin.com/jobs/search?keywords=QA&location=Sopot&sortBy=DD", False),
+        ("https://www.linkedin.com/jobs/search?keywords=Tester&location=Sopot&sortBy=DD", False),
+        # 2. Nationwide Remote queries
         ("https://www.linkedin.com/jobs/search?keywords=Manual%20QA&location=Poland&f_WT=2&sortBy=DD", True),
         ("https://www.linkedin.com/jobs/search?keywords=Tester%20Manualny&location=Poland&f_WT=2&sortBy=DD", True),
         ("https://www.linkedin.com/jobs/search?keywords=QA%20Tester&location=Poland&f_WT=2&sortBy=DD", True),
-        ("https://www.linkedin.com/jobs/search?keywords=QA&location=Gda%C5%84sk&sortBy=DD", False),
-        ("https://www.linkedin.com/jobs/search?keywords=Tester&location=Gda%C5%84sk&sortBy=DD", False),
     ]
     if deep:
         search_queries.extend([
             ("https://www.linkedin.com/jobs/search?keywords=Software%20Tester&location=Poland&f_WT=2&sortBy=DD", True),
             ("https://www.linkedin.com/jobs/search?keywords=Tester%20Oprogramowania&location=Poland&f_WT=2&sortBy=DD", True),
             ("https://www.linkedin.com/jobs/search?keywords=Quality%20Assurance&location=Poland&f_WT=2&sortBy=DD", True),
-            ("https://www.linkedin.com/jobs/search?keywords=QA&location=Gdynia&sortBy=DD", False),
-            ("https://www.linkedin.com/jobs/search?keywords=Tester&location=Gdynia&sortBy=DD", False),
+            ("https://www.linkedin.com/jobs/search?keywords=QA%20Engineer&location=Poland&f_WT=2&sortBy=DD", True),
+            ("https://www.linkedin.com/jobs/search?keywords=Manual%20Tester&location=Poland&f_WT=2&sortBy=DD", True),
         ])
         
     card_data = {}
     for query_url, default_remote in search_queries:
+        page = context.new_page()
         try:
-            page.goto(query_url, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(2000)
+            page.goto(query_url, wait_until="domcontentloaded", timeout=12000)
+            page.wait_for_timeout(1000)
             dismiss_cookie_consent(page)
             
             # Scroll slightly to load cards
             if deep:
                 for _ in range(4):
                     page.mouse.wheel(0, 2000)
-                    page.wait_for_timeout(1000)
+                    page.wait_for_timeout(500)
                     
             soup = BeautifulSoup(page.content(), 'html.parser')
             cards = soup.find_all('div', class_=lambda c: c and 'base-card' in str(c))
@@ -1348,9 +1716,18 @@ def scrape_linkedin(browser, deep=False):
                         'is_remote': default_remote
                     }
         except Exception as e:
-            logger.error(f"Error collecting LinkedIn cards from {query_url}: {e}")
+            logger.warning(f"Could not load LinkedIn query {query_url}: {e}")
+            if "ERR_TOO_MANY_REDIRECTS" in str(e):
+                try:
+                    context.clear_cookies()
+                except Exception:
+                    pass
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
             
-    page.close()
     logger.info(f"LinkedIn unique job cards collected: {len(card_data)}")
     
     # Filter candidates by title & location first
@@ -1417,16 +1794,35 @@ def scrape_linkedin(browser, deep=False):
             return True
         return False
 
-    # Sort candidates: unseen first (False < True), then keep natural sort order
-    candidates.sort(key=lambda c: 1 if is_candidate_in_db(c) else 0)
+    def candidate_sort_key(c_tuple):
+        c_url, c_item = c_tuple
+        loc_text = (c_item.get('location', '') + ' ' + c_item.get('title', '')).lower()
+        is_pom = bool(parsers.POMERANIA_REGEX.search(loc_text))
+        in_db = is_candidate_in_db(c_tuple)
+        
+        # Priority order:
+        # 0: Pomerania and not in DB (brand new local Gdańsk/Gdynia/Sopot offers)
+        # 1: Pomerania and already in DB
+        # 2: Remote and not in DB (brand new remote offers)
+        # 3: Remote and already in DB
+        if is_pom and not in_db:
+            return 0
+        elif is_pom and in_db:
+            return 1
+        elif not in_db:
+            return 2
+        else:
+            return 3
+
+    candidates.sort(key=candidate_sort_key)
     
-    # Inspect up to 25 in normal, 60 in deep
-    limit = 60 if deep else 25
+    # Inspect up to 35 in normal, 70 in deep
+    limit = 70 if deep else 35
     for url, item in candidates[:limit]:
-        job_page = browser.new_page()
+        job_page = context.new_page()
         try:
-            job_page.goto(url, wait_until="domcontentloaded", timeout=25000)
-            job_page.wait_for_timeout(1000)
+            job_page.goto(url, wait_until="domcontentloaded", timeout=12000)
+            job_page.wait_for_timeout(800)
             dismiss_cookie_consent(job_page)
             
             soup = BeautifulSoup(job_page.content(), 'html.parser')
@@ -1454,21 +1850,34 @@ def scrape_linkedin(browser, deep=False):
             ld_loc_type = ld_data.get('jobLocationType') or ''
             
             topcard_loc = ""
-            for tag in soup.find_all(['span', 'div'], class_=lambda cl: cl and any(x in str(cl) for x in ['topcard__flavor', 'location', 'workplace'])):
+            for tag in soup.find_all(['span', 'div', 'p', 'li', 'button', 'a'], class_=lambda cl: cl and any(x in str(cl) for x in ['topcard__flavor', 'location', 'workplace', 'job-details-jobs-unified-top-card__workplace-type', 'topcard__workplace-type', 'job-details-preferences-and-skills', 'ui-label', 'pill', 'badge', 'fit-pill', 'insight'])):
                 topcard_loc += " " + tag.get_text(strip=True)
                 
             combined_loc_text = f"{item['location']} {ld_locality} {topcard_loc} {item['title']}"
             is_pomerania = bool(parsers.POMERANIA_REGEX.search(combined_loc_text))
             
-            is_hybrid_desc = bool(re.search(
-                r'(?i)\b(hybryd\w*|hybrid|model hybrydowy|praca hybrydowa|system hybrydowy|dni z biura|z biura w\b|z biura we\b)\b',
-                desc[:2500] + ' ' + combined_loc_text
-            ))
-            is_onsite_desc = bool(re.search(
-                r'(?i)\b(stacjonarn\w*|on-site|100%\s*stacjonarnie|praca z biura)\b',
-                desc[:2500] + ' ' + combined_loc_text
-            ))
-            has_other_city = bool(parsers.NON_POMERANIA_CITIES_REGEX.search(combined_loc_text))
+            # Robust standalone pill extraction (handles obfuscated classes in authenticated view)
+            page_pills = set()
+            for tag in soup.find_all(['span', 'button', 'a']):
+                t_pill = tag.get_text(strip=True)
+                if t_pill in ['Remote', '✓ Remote', '✔ Remote', 'Zdalna', 'Praca zdalna', 'Hybrid', '✓ Hybrid', '✔ Hybrid', 'Hybrydowa', 'Praca hybrydowa', 'On-site', '✓ On-site', 'Stacjonarna']:
+                    page_pills.add(t_pill.lower().replace('✓', '').replace('✔', '').strip())
+                    
+            has_remote_pill = 'remote' in page_pills or 'zdalna' in page_pills or 'praca zdalna' in page_pills or bool(re.search(r'(?i)[✓✔]?\s*remote\b', topcard_loc))
+            has_hybrid_pill = 'hybrid' in page_pills or 'hybrydowa' in page_pills or 'praca hybrydowa' in page_pills or bool(re.search(r'(?i)[✓✔]?\s*hybrid\b', topcard_loc))
+            has_onsite_pill = 'on-site' in page_pills or 'stacjonarna' in page_pills or bool(re.search(r'(?i)[✓✔]?\s*on-site\b', topcard_loc))
+            
+            is_hybrid_desc = has_hybrid_pill or bool(re.search(
+                r'(?i)\b(hybryd\w*|hybrid\w*|model\s+hybrydowy|praca\s+hybrydowa|system\s+hybrydowy|dni\s+(?:w|z)\s+biura|z\s+biura\s+(?:w|we)\b|office\s+presence|work\s+from\s+(?:the\s+)?office|days?\s+from\s+(?:the\s+)?office|days?\s+(?:a|per)\s+(?:week|month)\s+in\s+(?:the\s+)?office|in-office|in\s+office|willing\s+to\s+work\s+in\s+hybrid|hybrid\s+model)\b',
+                desc + ' ' + combined_loc_text
+            )) or bool(re.search(r'(?i)\bhybrid\b', topcard_loc))
+            
+            is_onsite_desc = has_onsite_pill or bool(re.search(
+                r'(?i)\b(stacjonarn\w*|on-site|onsite|100%\s*stacjonarnie|praca\s+z\s+biura|office-based|work\s+on-site|based\s+in\s+our\s+office)\b',
+                desc + ' ' + combined_loc_text
+            )) or bool(re.search(r'(?i)\bon-site\b', topcard_loc))
+            
+            has_other_city = bool(parsers.NON_POMERANIA_CITIES_REGEX.search(combined_loc_text)) or bool(parsers.NON_POMERANIA_CITIES_REGEX.search(desc))
             
             # REJECT if hybrid outside Pomerania
             if is_hybrid_desc and not is_pomerania:
@@ -1483,9 +1892,23 @@ def scrape_linkedin(browser, deep=False):
                 continue
                 
             # REJECT if located in another city and not TELECOMMUTE and not explicitly 100% remote
-            is_100_remote = (ld_loc_type == 'TELECOMMUTE') or bool(re.search(r'(?i)\b(100%\s*remote|fully\s*remote|ca[łl]kowicie\s*zdalnie|remote|zdalnie)\b', topcard_loc))
-            if has_other_city and not is_pomerania and not is_100_remote:
-                logger.info(f"  REJECTED (LinkedIn) other city not 100% remote: {item['title']} @ {combined_loc_text[:60]}")
+            is_100_remote = (ld_loc_type == 'TELECOMMUTE') or has_remote_pill or bool(re.search(r'(?i)\b(100%\s*remote|fully\s*remote|ca[łl]kowicie\s*zdalnie|w\s*pe[łl]ni\s*zdalnie)\b', topcard_loc + ' ' + desc))
+            
+            # If it mentions another city and is not in Pomerania, it MUST be strictly 100% remote without any office visits
+            if has_other_city and not is_pomerania:
+                if not is_100_remote:
+                    logger.info(f"  REJECTED (LinkedIn) other city not 100% remote: {item['title']} @ {combined_loc_text[:60]}")
+                    record_rejected_other("LinkedIn", item['title'], "Location")
+                    continue
+                # Even if 100% remote tag exists, if description mentions hybrid or days from office outside Pomerania, reject!
+                if is_hybrid_desc or is_onsite_desc:
+                    logger.info(f"  REJECTED (LinkedIn) pseudo-remote with non-Pomerania office requirement: {item['title']} @ {combined_loc_text[:60]}")
+                    record_rejected_other("LinkedIn", item['title'], "Location")
+                    continue
+            
+            # If not Pomerania and not explicitly remote / telecommute at all
+            if not is_pomerania and not is_100_remote and ld_loc_type != 'TELECOMMUTE' and not re.search(r'(?i)\b(remote|zdalnie)\b', topcard_loc + ' ' + item['location']):
+                logger.info(f"  REJECTED (LinkedIn) not remote and not Pomerania: {item['title']} @ {combined_loc_text[:60]}")
                 record_rejected_other("LinkedIn", item['title'], "Location")
                 continue
 
@@ -1547,20 +1970,25 @@ def scrape_linkedin(browser, deep=False):
                     
             pub_date = parsers.format_date_str(item['pub_date'] or str(ld_data.get('datePosted') or ''))
             
-            if is_pomerania and is_hybrid_desc:
+            if is_pomerania:
                 m_pom = parsers.POMERANIA_REGEX.search(combined_loc_text)
                 p_city = m_pom.group(0).title() if m_pom else "Gdańsk"
-                city_display = f"{p_city} (Hybrid)"
-            elif is_pomerania and is_100_remote:
-                m_pom = parsers.POMERANIA_REGEX.search(combined_loc_text)
-                p_city = m_pom.group(0).title() if m_pom else "Gdańsk"
-                city_display = f"{p_city} / Remote"
-            elif is_pomerania:
-                m_pom = parsers.POMERANIA_REGEX.search(combined_loc_text)
-                city_display = m_pom.group(0).title() if m_pom else "Gdańsk"
-            else:
+                if is_hybrid_desc:
+                    city_display = f"{p_city} (Hybrid)"
+                elif is_100_remote:
+                    city_display = f"{p_city} / Remote"
+                else:
+                    city_display = p_city
+            elif is_100_remote and not is_hybrid_desc and not is_onsite_desc:
                 city_display = "Remote"
+            elif not has_other_city and not is_hybrid_desc and not is_onsite_desc:
+                city_display = "Remote"
+            else:
+                logger.info(f"  REJECTED (LinkedIn) fallback non-Pomerania non-remote: {item['title']} @ {combined_loc_text[:60]}")
+                record_rejected_other("LinkedIn", item['title'], "Location")
+                continue
             
+            stack_tags = ", ".join(parsers.extract_tech_stack(f"{item['title']} {desc}", max_tags=9))
             jobs.append({
                 'title': item['title'],
                 'url': url,
@@ -1568,7 +1996,8 @@ def scrape_linkedin(browser, deep=False):
                 'source': 'LinkedIn',
                 'city': city_display,
                 'pay': pay,
-                'published_at': pub_date
+                'published_at': pub_date,
+                'tech_stack': stack_tags
             })
             record_accepted("LinkedIn", item['title'])
             logger.info(f"  ACCEPTED (LinkedIn): {item['title']} @ {item['company']} | {city_display} | {pay}")
@@ -1578,28 +2007,40 @@ def scrape_linkedin(browser, deep=False):
         finally:
             job_page.close()
             
+    try:
+        context.close()
+    except:
+        pass
+        
     return jobs
 
 
 def scrape_rocketjobs(browser, deep=False):
     logger.info("Scraping RocketJobs...")
-    page = browser.new_page()
+    update_progress("Rocket", "", "Scanning RocketJobs listings...")
+    context = create_stealth_context(browser)
+    page = context.new_page()
     jobs = []
     
     search_queries = [
-        "https://rocketjobs.pl/oferty-pracy/wszystkie-lokalizacje?keyword=tester",
-        "https://rocketjobs.pl/oferty-pracy/wszystkie-lokalizacje?keyword=qa"
+        "https://rocketjobs.pl/oferty-pracy/trojmiasto?keyword=tester",
+        "https://rocketjobs.pl/oferty-pracy/praca-zdalna?keyword=tester",
+        "https://rocketjobs.pl/oferty-pracy/trojmiasto?keyword=qa",
+        "https://rocketjobs.pl/oferty-pracy/praca-zdalna?keyword=qa",
     ]
     if deep:
-        search_queries.append("https://rocketjobs.pl/oferty-pracy/wszystkie-lokalizacje?keyword=quality")
+        search_queries.extend([
+            "https://rocketjobs.pl/oferty-pracy/wszystkie-lokalizacje?keyword=tester%20manualny",
+            "https://rocketjobs.pl/oferty-pracy/wszystkie-lokalizacje?keyword=qa%20tester",
+        ])
         
     seen_urls = set()
     raw_offers = []
     
     for q_url in search_queries:
         try:
-            page.goto(q_url, wait_until="networkidle", timeout=30000)
-            page.wait_for_timeout(2000)
+            page.goto(q_url, wait_until="domcontentloaded", timeout=15000)
+            page.wait_for_timeout(1500)
             dismiss_cookie_consent(page)
             
             # Scroll
@@ -1609,6 +2050,18 @@ def scrape_rocketjobs(browser, deep=False):
                 page.wait_for_timeout(1000)
                 
             cards = page.evaluate("""() => {
+                const links = Array.from(document.querySelectorAll('a[href*="/oferta-pracy/"]'));
+                if (links.length > 0) {
+                    return links.map(a => {
+                        let card = a;
+                        while (card.parentElement && !card.tagName.match(/LI|ARTICLE/i) && card.parentElement.innerText.length < 600) {
+                            card = card.parentElement;
+                        }
+                        const hTag = card.querySelector('h1, h2, h3, h4');
+                        const title = (hTag ? hTag.innerText : a.innerText).trim().split('\\n')[0];
+                        return { title, url: a.href.replace('rocketjobs.pl//', 'rocketjobs.pl/'), cardText: card.innerText };
+                    });
+                }
                 const h3s = Array.from(document.querySelectorAll('h3'));
                 return h3s.map(h3 => {
                     const title = h3.innerText.trim();
@@ -1685,6 +2138,7 @@ def scrape_rocketjobs(browser, deep=False):
         if m_date:
             pub_date = m_date.group(1).strip()
             
+        stack_tags = ", ".join(parsers.extract_tech_stack(f"{title} {card_text}", max_tags=9))
         job_item = {
             'title': title,
             'company': company,
@@ -1692,12 +2146,14 @@ def scrape_rocketjobs(browser, deep=False):
             'city': city,
             'pay': pay,
             'published_at': pub_date,
-            'source': 'RocketJobs'
+            'source': 'RocketJobs',
+            'tech_stack': stack_tags
         }
         jobs.append(job_item)
         record_accepted("Rocket", title)
         logger.info(f"  ACCEPTED (RocketJobs): {title} @ {company} | {city} | {pay}")
         
+    context.close()
     return jobs
 
 
@@ -1760,9 +2216,18 @@ def scrape_qaboard(browser, deep=False):
             address = (j.get('address') or '').strip()
             work_mode = (j.get('work_mode') or '').strip()
             subcategory = (j.get('subcategory') or '').strip()
+            category = (j.get('category') or '').strip()
             emp_type = (j.get('employment_type') or '').strip()
             
-            # Title filter (Strict Manual QA only)
+            # 1. Subcategory / Category check (Strict Manual QA only)
+            subcat_lower = subcategory.lower()
+            cat_lower = category.lower()
+            if any(k in subcat_lower for k in ['automatyczn', 'automation', 'sdet', 'cybersecurity', 'penetration', 'performance']) or any(k in cat_lower for k in ['cybersecurity', 'penetration']):
+                logger.info(f"  REJECTED (QABoard) automation subcategory: {title} ({subcategory})")
+                record_rejected_automation("QABoard", title)
+                continue
+            
+            # 2. Title filter (Strict Manual QA only)
             if not parsers.is_title_valid(title):
                 logger.info(f"  REJECTED (QABoard) title: {title}")
                 if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
@@ -1771,16 +2236,34 @@ def scrape_qaboard(browser, deep=False):
                     record_rejected_other("QABoard", title, "Title")
                 continue
                 
-            # Automation check
+            # 3. Skills & Technologies check (strictly required skills only, excluding NiceToHave)
+            skills = [
+                s.get('name', '')
+                for s in (j.get('skills') or [])
+                if isinstance(s, dict)
+                and str(s.get('skillType') or '').lower() not in ('nice-to-have', 'nicetohave', 'optional')
+                and str(s.get('skillLevel') or '').lower() not in ('nicetohave', 'nice-to-have', 'optional')
+            ]
+            skills_text = ' '.join(skills)
             if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
                 logger.info(f"  REJECTED (QABoard) automation: {title}")
                 record_rejected_automation("QABoard", title)
                 continue
+            if skills_text and (parsers.AUTOMATION_TOOLS_REGEX.search(skills_text) or re.search(r'(?i)\b(test\s*automation|automatyzacj\w*|robot\s*framework|pytest)\b', skills_text)):
+                logger.info(f"  REJECTED (QABoard) automation skills: {title} ({skills_text})")
+                record_rejected_automation("QABoard", title)
+                continue
                 
-            # Location check: Remote OR Pomerania
+            # 4. Location check: Remote OR Pomerania
             is_remote = work_mode.lower() == 'remote' or 'zdal' in work_mode.lower()
             is_pom = bool(parsers.POMERANIA_REGEX.search(city)) or bool(parsers.POMERANIA_REGEX.search(address))
+            is_other = bool(re.search(r'(?i)\b(warszaw\w*|warsaw|krak[óo]w|krakow|wroc[łl]aw|wroclaw|pozna[ńn]|poznan|katowic\w*|silesia|[łl][óo]d[źz]|lodz|szczecin|lublin|bia[łl]ystok|rzesz[óo]w|bydgoszcz|toru[ńn])\b', city))
             
+            if (is_other or 'hybrid' in work_mode.lower() or 'on-site' in work_mode.lower()) and not is_pom and not is_remote:
+                logger.info(f"  REJECTED (QABoard) non-Pomerania location: {title} ({city}, {work_mode})")
+                record_rejected_other("QABoard", title, "Location")
+                continue
+                
             if not is_remote and not is_pom:
                 logger.info(f"  REJECTED (QABoard) location: {title} ({city}, {work_mode})")
                 record_rejected_other("QABoard", title, "Location")
@@ -1816,6 +2299,7 @@ def scrape_qaboard(browser, deep=False):
                     
             valid_from = (j.get('valid_from') or j.get('imported_at') or '')[:10]
             contract_type = "B2B" if emp_type.upper() == "B2B" else ("UoP" if emp_type.upper() == "UOP" else "")
+            stack_tags = ", ".join(parsers.extract_tech_stack(title, max_tags=9, portal_skills=skills))
             
             job_item = {
                 'title': title,
@@ -1825,7 +2309,8 @@ def scrape_qaboard(browser, deep=False):
                 'pay': pay,
                 'published_at': valid_from,
                 'contract_type': contract_type,
-                'source': 'QABoard'
+                'source': 'QABoard',
+                'tech_stack': stack_tags
             }
             jobs.append(job_item)
             record_accepted("QABoard", title)
@@ -1850,7 +2335,17 @@ def scrape_qaboard(browser, deep=False):
             work_modes = j.get('work_modes') or []
             modes_str = " ".join(work_modes).lower()
             cities_str = " ".join(cities)
+            main_role = (j.get('main_role') or '').strip()
+            techs = j.get('technologies') or []
+            tech_text = " ".join(str(t) for t in techs)
             
+            # 1. Main role filter
+            if any(k in main_role.lower() for k in ['automation', 'automatyz', 'sdet', 'manager', 'lead', 'coordinator', 'koordynator']):
+                logger.info(f"  REJECTED (QABoard) direct role: {title} ({main_role})")
+                record_rejected_automation("QABoard", title)
+                continue
+            
+            # 2. Title filter
             if not parsers.is_title_valid(title):
                 logger.info(f"  REJECTED (QABoard) title: {title}")
                 if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
@@ -1859,11 +2354,17 @@ def scrape_qaboard(browser, deep=False):
                     record_rejected_other("QABoard", title, "Title")
                 continue
                 
+            # 3. Technologies check
             if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
                 logger.info(f"  REJECTED (QABoard) automation: {title}")
                 record_rejected_automation("QABoard", title)
                 continue
+            if tech_text and parsers.AUTOMATION_TOOLS_REGEX.search(tech_text):
+                logger.info(f"  REJECTED (QABoard) direct automation techs: {title} ({tech_text})")
+                record_rejected_automation("QABoard", title)
+                continue
                 
+            # 4. Location check
             is_remote = 'remote' in modes_str or 'zdal' in modes_str
             is_pom = bool(parsers.POMERANIA_REGEX.search(cities_str))
             
@@ -1901,6 +2402,7 @@ def scrape_qaboard(browser, deep=False):
             created_at = (j.get('created_at') or '')[:10]
             contract_types = j.get('contract_types') or []
             contract_type = " / ".join(contract_types) if contract_types else ""
+            stack_tags = ", ".join(parsers.extract_tech_stack(title, max_tags=9, portal_skills=[str(t) for t in (techs or []) if t]))
             
             job_item = {
                 'title': title,
@@ -1910,7 +2412,8 @@ def scrape_qaboard(browser, deep=False):
                 'pay': pay,
                 'published_at': created_at,
                 'contract_type': contract_type,
-                'source': 'QABoard'
+                'source': 'QABoard',
+                'tech_stack': stack_tags
             }
             jobs.append(job_item)
             record_accepted("QABoard", title)
@@ -1943,6 +2446,7 @@ def scrape_qaboard(browser, deep=False):
                 
             html = page.content()
             soup = BeautifulSoup(html, 'html.parser')
+            
             articles = soup.find_all('article')
             
             for art in articles:
@@ -2046,8 +2550,9 @@ def scrape_qaboard(browser, deep=False):
 
 
 def run_scraper(portal="ALL", deep=False):
-    global SCRAPER_STATE
+    global SCRAPER_STATE, AUDIT_LOG
     reset_metrics()
+    AUDIT_LOG.clear()
     
     tasks = []
     p_upper = portal.upper()
@@ -2071,6 +2576,8 @@ def run_scraper(portal="ALL", deep=False):
         tasks.append(("RocketJobs", scrape_rocketjobs))
     if p_upper in ["ALL", "QABOARD", "QA_BOARD"]:
         tasks.append(("QABoard", scrape_qaboard))
+    if p_upper in ["ALL", "DIRECT", "COMPANIES"]:
+        tasks.append(("Direct", lambda browser, deep: company_scrapers.scrape_direct_companies(browser, deep)))
 
     SCRAPER_STATE["is_running"] = True
     SCRAPER_STATE["portal"] = portal
@@ -2084,10 +2591,10 @@ def run_scraper(portal="ALL", deep=False):
     
     all_raw_jobs = []
     
-    # headless=False with stealth flags to bypass WAF / Cloudflare blocks
+    # headless=True with stealth flags prevents unwanted desktop windows and hangs
     with sync_playwright() as p:
         browser = p.chromium.launch(
-            headless=False,
+            headless=True,
             args=[
                 '--disable-blink-features=AutomationControlled',
                 '--no-sandbox',
@@ -2134,13 +2641,16 @@ def run_scraper(portal="ALL", deep=False):
             'source': raw.get('source', 'Unknown'),
             'city': raw.get('city', ''),
             'pay': raw.get('pay') or 'Not given',
-            'published_at': raw.get('published_at', '')
+            'published_at': raw.get('published_at', ''),
+            'contract_type': raw.get('contract_type') or job.get('contract_type', ''),
+            'tech_stack': raw.get('tech_stack') or job.get('tech_stack', '')
         })
     
     logger.info(f"FINAL: {len(final_jobs)} unique valid jobs from {len(all_raw_jobs)} raw matches")
     return {
         "jobs": final_jobs,
-        "metrics": dict(METRICS)
+        "metrics": dict(METRICS),
+        "audit_log": list(AUDIT_LOG)
     }
 
 if __name__ == "__main__":

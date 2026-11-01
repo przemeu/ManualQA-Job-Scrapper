@@ -1,4 +1,4 @@
-﻿# Python cache
+# Python cache
 __pycache__/
 *.py[cod]
 *.class
@@ -16,6 +16,8 @@ env/
 # Database & Sensitive Local Data
 # WARNING: jobs.db contains your personal Telegram bot token, chat ID, and notes.
 jobs.db
+snapshots/
+scan_audit_report.json
 
 # IDE & OS
 .vscode/

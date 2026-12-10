@@ -193,6 +193,16 @@
         body.hide-money .money-field {
             display: none !important;
         }
+        body.privacy-blur .company-blur-target {
+            filter: blur(5px);
+            user-select: none;
+            pointer-events: none;
+        }
+        body.privacy-blur .positive-stage-blur-target {
+            filter: blur(6px);
+            user-select: none;
+            pointer-events: none;
+        }
         .tabular-nums {
             font-variant-numeric: tabular-nums;
         }
@@ -393,9 +403,15 @@
                 </div>
                 <div>
                     <h1 class="text-base font-semibold tracking-tight text-[#1F2328] leading-tight">Job Fetcher</h1>
-                    <div class="flex items-center gap-1.5 text-xs text-[#5B6470]" id="lastCheckedContainer" title="No scan recorded yet">
-                        <span class="w-1.5 h-1.5 rounded-full bg-[#1E9E5A]"></span>
-                        <span id="lastCheckedVal">Updated just now</span>
+                    <div class="flex items-center gap-2 text-xs text-[#5B6470]">
+                        <div class="flex items-center gap-1.5" id="lastCheckedContainer" title="No scan recorded yet">
+                            <span class="w-1.5 h-1.5 rounded-full bg-[#1E9E5A]"></span>
+                            <span id="lastCheckedVal">Updated just now</span>
+                        </div>
+                        <button type="button" onclick="openSettingsForLinkedInCookie()" id="liCookieHeaderPill" class="inline-flex items-center gap-1 px-2 py-0.2 rounded-full text-[10px] font-semibold border border-[#E5E3DE] bg-[#F7F6F3] text-[#5B6470] hover:opacity-85 transition-colors cursor-pointer" title="Status ciasteczka LinkedIn (li_at) — kliknij aby skonfigurować">
+                            <span id="liCookieHeaderDot" class="w-1.5 h-1.5 rounded-full bg-[#8C95A0]"></span>
+                            <span id="liCookieHeaderText">LI: ...</span>
+                        </button>
                     </div>
                 </div>
             </div>
@@ -412,6 +428,10 @@
                 </button>
 
                 <!-- Secondary Icon-only buttons with tooltips -->
+                <button onclick="togglePrivacyBlur()" id="privacyBlurBtn" class="hidden h-8 px-2.5 rounded-[6px] border border-[#E5E3DE] bg-white hover:bg-[#F2F1ED] text-[#5B6470] hover:text-[#1F2328] text-xs font-medium items-center gap-1.5 transition-colors cursor-pointer shadow-2xs" title="Temporarily blur all companies and positive-stage swimlane offers (Alt+B)">
+                    <i data-lucide="shield" id="privacyBlurIcon" class="w-3.5 h-3.5"></i>
+                    <span>Blur</span>
+                </button>
                 <button onclick="toggleHideMoney()" id="hideMoneyBtn" class="w-8 h-8 rounded-[6px] border border-[#E5E3DE] bg-white hover:bg-[#F2F1ED] text-[#5B6470] hover:text-[#1F2328] flex items-center justify-center transition-colors cursor-pointer shadow-2xs" title="Hide all salary numbers for public presentations">
                     <i data-lucide="eye-off" id="hideMoneyIcon" class="w-4 h-4"></i>
                 </button>
@@ -421,6 +441,7 @@
                 <button onclick="openSettingsModal()" id="settingsBtn" class="w-8 h-8 rounded-[6px] border border-[#E5E3DE] bg-white hover:bg-[#F2F1ED] text-[#5B6470] hover:text-[#1F2328] flex items-center justify-center transition-colors cursor-pointer relative shadow-2xs" title="Settings, Alerts & Auto-Scan">
                     <i data-lucide="settings" class="w-4 h-4"></i>
                     <span id="autoScanPill" class="hidden absolute top-1 right-1 w-2 h-2 rounded-full bg-[#1E9E5A]"></span>
+                    <span id="liCookieExpiredDot" class="hidden absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-[#D9383A] text-white text-[9px] font-bold flex items-center justify-center border border-white" title="LinkedIn cookie (li_at) expired">!</span>
                 </button>
 
                 <div class="h-4 w-px bg-[#E5E3DE] mx-1"></div>
@@ -435,7 +456,7 @@
                 <div class="relative" id="portalsDropdownContainer">
                     <button onclick="togglePortalsMenu(event)" id="portalsMenuBtn" class="h-8 px-2.5 rounded-[6px] border border-[#E5E3DE] bg-white hover:bg-[#F2F1ED] text-[#5B6470] hover:text-[#1F2328] text-xs font-medium transition-colors flex items-center gap-1 cursor-pointer shadow-2xs" title="Scan specific portal">
                         <i data-lucide="globe" class="w-3.5 h-3.5"></i>
-                        <span>Portals (11)</span>
+                        <span>Portals (12)</span>
                         <i data-lucide="chevron-down" class="w-3 h-3 text-[#8C95A0]"></i>
                     </button>
                     
@@ -455,7 +476,8 @@
                             <button onclick="refreshJobs('LINKEDIN'); closePortalsMenu();" id="refreshBtn-LINKEDIN" class="text-left px-2 py-1.5 rounded-[4px] hover:bg-[#F7F6F3] text-xs text-[#1F2328] font-medium cursor-pointer transition-colors">LinkedIn</button>
                             <button onclick="refreshJobs('ROCKET'); closePortalsMenu();" id="refreshBtn-ROCKET" class="text-left px-2 py-1.5 rounded-[4px] hover:bg-[#F7F6F3] text-xs text-[#1F2328] font-medium cursor-pointer transition-colors">RocketJobs</button>
                             <button onclick="refreshJobs('QABOARD'); closePortalsMenu();" id="refreshBtn-QABOARD" class="text-left px-2 py-1.5 rounded-[4px] hover:bg-[#F7F6F3] text-xs text-[#1F2328] font-medium cursor-pointer transition-colors">QA Board</button>
-                            <button onclick="refreshJobs('DIRECT'); closePortalsMenu();" id="refreshBtn-DIRECT" class="text-left px-2 py-1.5 rounded-[4px] hover:bg-[#F7F6F3] text-xs text-[#1F2328] font-medium col-span-2 cursor-pointer transition-colors border-t border-[#E5E3DE] mt-0.5 pt-1.5">Direct Careers (13 Cos)</button>
+                            <button onclick="refreshJobs('PRACAPL'); closePortalsMenu();" id="refreshBtn-PRACAPL" class="text-left px-2 py-1.5 rounded-[4px] hover:bg-[#F7F6F3] text-xs text-[#1F2328] font-medium cursor-pointer transition-colors">Praca.pl</button>
+                            <button onclick="refreshJobs('DIRECT'); closePortalsMenu();" id="refreshBtn-DIRECT" class="text-left px-2 py-1.5 rounded-[4px] hover:bg-[#F7F6F3] text-xs text-[#1F2328] font-medium cursor-pointer transition-colors">Direct + ATS (30+)</button>
                         </div>
                     </div>
                 </div>
@@ -464,6 +486,12 @@
                 <button onclick="confirmDeepSearch()" id="refreshBtn-DEEP" class="h-8 px-2.5 rounded-[6px] border border-[#E5E3DE] bg-white hover:bg-[#F2F1ED] text-[#5B6470] hover:text-[#1F2328] text-xs font-medium transition-colors flex items-center gap-1 cursor-pointer shadow-2xs" title="Exhaustive deep scan across all boards">
                     <i data-lucide="search" class="w-3.5 h-3.5"></i>
                     <span class="hidden sm:inline">Deep Search</span>
+                </button>
+
+                <!-- Scan LinkedIn Recruiter Posts (Last 24h) -->
+                <button onclick="scanRecruiterPosts(24)" id="scanPostsBtn" class="h-8 px-2.5 rounded-[6px] border border-[#E5E3DE] bg-white hover:bg-[#F2F1ED] text-[#5B6470] hover:text-[#1F2328] text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer shadow-2xs" title="Scan LinkedIn feed posts from recruiters about Manual QA roles (Last 24h)">
+                    <i data-lucide="radar" class="w-3.5 h-3.5"></i>
+                    <span class="hidden sm:inline">Scan LI Posts (24h)</span>
                 </button>
 
                 <!-- Refresh All (Secondary Button) -->
@@ -503,6 +531,10 @@
                     <span>All</span>
                     <span id="tabCount-ALL" class="text-[11px] font-semibold text-[#8C95A0]">0</span>
                 </button>
+                <button onclick="switchTab('POSTS')" id="tab-POSTS" class="tab-btn px-3 py-2 text-xs font-medium text-[#5B6470] hover:text-[#1F2328] rounded-t-[6px] flex items-center gap-1.5 cursor-pointer transition-colors" title="LinkedIn feed posts by recruiters hiring Manual QA / Testers">
+                    <span>Recruiter Posts</span>
+                    <span id="tabCount-POSTS" class="text-[11px] font-semibold text-[#8C95A0]">0</span>
+                </button>
 
                 <!-- View Mode Switcher (Visible ONLY on ACCEPTED tab) -->
                 <div id="viewModeSwitcher" class="hidden items-center gap-1 bg-[#F7F6F3] p-0.5 rounded-[6px] text-xs border border-[#E5E3DE] ml-4">
@@ -516,6 +548,25 @@
             </div>
         </div>
     </header>
+
+    <!-- Global LinkedIn Cookie Expired Banner -->
+    <div id="liCookieGlobalBanner" class="hidden flex-shrink-0 bg-[#FDF2F1] border-b border-[#F3B8B2] px-4 sm:px-6 py-2 flex items-center justify-between gap-3">
+        <div class="flex items-center gap-2.5 text-xs text-[#9E2A22]">
+            <i data-lucide="alert-octagon" class="w-4 h-4 text-[#D9383A] flex-shrink-0"></i>
+            <div>
+                <span class="font-semibold">Ciasteczko LinkedIn (<code>li_at</code>) wygasło!</span>
+                <span class="text-[#7A271A] ml-1">Skanowanie Recruiter Posts oraz zalogowany skan LinkedIn nie działają poprawnie, dopóki nie wkleisz nowego <code>li_at</code>.</span>
+            </div>
+        </div>
+        <div class="flex items-center gap-2 flex-shrink-0">
+            <button onclick="openSettingsForLinkedInCookie()" class="px-2.5 py-1 rounded-[6px] bg-[#D9383A] hover:bg-[#B42318] text-white text-xs font-medium cursor-pointer transition-colors shadow-2xs">
+                Zaktualizuj <code>li_at</code>
+            </button>
+            <button onclick="checkLinkedInCookieStatus(true)" class="px-2 py-1 rounded-[6px] bg-white border border-[#E5E3DE] hover:bg-[#F2F1ED] text-[#5B6470] text-xs font-medium cursor-pointer transition-colors" title="Sprawdź ponownie status ciasteczka">
+                Sprawdź
+            </button>
+        </div>
+    </div>
 
     <!-- Application Body: Pinned Left Sidebar + Main Content -->
     <div class="flex-1 min-h-0 flex overflow-hidden">
@@ -579,8 +630,9 @@
                         <option value="Protocol">The Protocol</option>
                         <option value="4programmers">4programmers</option>
                         <option value="Rocket">RocketJobs</option>
-                        <option value="QA Board">QA Board</option>
-                        <option value="Direct">Direct Careers (13 Cos)</option>
+                        <option value="QABoard">QA Board</option>
+                        <option value="Praca.pl">Praca.pl</option>
+                        <option value="Direct">Direct + ATS (30+ Cos)</option>
                     </select>
                 </div>
 
@@ -597,6 +649,12 @@
                         <option value="company-desc">Company (Z–A)</option>
                         <option value="title-asc">Title (A–Z)</option>
                     </select>
+                </div>
+
+                <!-- Cross-portal deduplication toggle -->
+                <div class="pt-2.5 border-t border-[#E5E3DE] flex items-center justify-between">
+                    <label for="groupDuplicatesToggle" class="text-xs font-medium text-[#1F2328] cursor-pointer" title="Merge identical company + role offers across portals into one card">Group duplicates</label>
+                    <input type="checkbox" id="groupDuplicatesToggle" checked onchange="applyFilters()" class="w-3.5 h-3.5 accent-[#2F6FEB] cursor-pointer" />
                 </div>
 
                 <!-- Reset Filters Button -->
@@ -1013,12 +1071,16 @@
                 </div>
 
                 <div class="pt-2 border-t border-[#E5E3DE] flex items-center justify-between">
-                    <div class="flex gap-2">
+                    <div class="flex items-center gap-2">
                         <button type="button" onclick="moveJobFromModal('NEW')" class="text-xs text-[#5B6470] hover:text-[#1F2328] hover:bg-[#F2F1ED] px-2.5 py-1.5 rounded-[6px] transition-colors font-medium cursor-pointer">
                             Move to New
                         </button>
                         <button type="button" onclick="moveJobFromModal('IGNORED')" class="text-xs text-[#5B6470] hover:text-[#C8453B] hover:bg-[#FDF2F1] px-2.5 py-1.5 rounded-[6px] transition-colors font-medium cursor-pointer">
                             Ignore
+                        </button>
+                        <button type="button" onclick="deleteJobFromModal()" id="modalDeleteBtn" class="text-xs text-[#C8453B] hover:bg-[#FDF2F1] border border-transparent hover:border-[#F85149]/30 px-2.5 py-1.5 rounded-[6px] transition-colors font-medium inline-flex items-center gap-1 cursor-pointer" title="Permanently delete this offer from database">
+                            <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                            <span>Delete Offer</span>
                         </button>
                     </div>
                     <div class="flex gap-2">
@@ -1232,6 +1294,25 @@
             applyFilters();
         }
 
+        function togglePrivacyBlur() {
+            const isBlurred = document.body.classList.toggle('privacy-blur');
+            const btn = document.getElementById('privacyBlurBtn');
+            if (btn) {
+                if (isBlurred) {
+                    btn.classList.add('filter-chip-active');
+                } else {
+                    btn.classList.remove('filter-chip-active');
+                }
+            }
+        }
+
+        window.addEventListener('keydown', (e) => {
+            if (e.altKey && (e.key === 'b' || e.key === 'B')) {
+                e.preventDefault();
+                togglePrivacyBlur();
+            }
+        });
+
         function setViewMode(mode) {
             if (mode === 'board' && currentTab !== 'ACCEPTED') {
                 mode = 'list';
@@ -1284,7 +1365,12 @@
             applyFilters();
         }
 
+        let allCurrentRecruiterPosts = [];
+
         async function fetchJobs() {
+            if (currentTab === 'POSTS') {
+                return await fetchRecruiterPosts();
+            }
             const listEl = document.getElementById('jobList');
             const spinner = document.getElementById('simpleSpinner');
             const loadingState = document.getElementById('loadingState');
@@ -1314,7 +1400,7 @@
                 const res = await fetch('/api/jobs/counts');
                 if (!res.ok) return;
                 const counts = await res.json();
-                ['ALL', 'NEW', 'ACCEPTED', 'IGNORED', 'WRONG'].forEach(tab => {
+                ['ALL', 'NEW', 'ACCEPTED', 'IGNORED', 'WRONG', 'POSTS'].forEach(tab => {
                     const countEl = document.getElementById(`tabCount-${tab}`);
                     if (countEl && counts[tab] !== undefined) {
                         countEl.innerText = counts[tab];
@@ -1327,8 +1413,14 @@
             } catch(e) {}
         }
 
+        function hasValidSalary(pay) {
+            if (!pay) return false;
+            const p = String(pay).trim().toLowerCase();
+            return p !== 'not given' && p !== 'not disclosed' && p !== 'not dislosed' && p !== 'brak widełek' && p !== 'brak widelek' && p !== 'none' && p !== '-' && p !== '—';
+        }
+
         function parseSalaryNumber(pay) {
-            if (!pay || pay === 'Not given' || pay === 'brak widełek') return -1;
+            if (!hasValidSalary(pay)) return -1;
             const cleaned = pay.replace(/\xa0/g, ' ').replace(/\s+/g, '').replace(',', '.');
             const nums = cleaned.match(/\d+(?:\.\d+)?/g);
             if (!nums) return -1;
@@ -1482,7 +1574,7 @@
         }
 
         function calculateNetTakeHome(payStr, contractType = '') {
-            if (!payStr || payStr === 'Not given' || payStr === 'brak widełek') return null;
+            if (!hasValidSalary(payStr)) return null;
             
             let normalized = payStr.replace(/\)\s*\/\s*(?=\d|\b(?:od|do|up\s*to)\b)/gi, ') | ');
             if (normalized.includes(' | ') && (normalized.includes('(UoP)') || normalized.includes('(B2B)') || normalized.toLowerCase().includes('uop') || normalized.toLowerCase().includes('b2b'))) {
@@ -1659,7 +1751,7 @@
                 }
 
                 if (activeFilters.salary) {
-                    if (!job.pay || job.pay === 'Not given' || job.pay === 'brak widełek') return false;
+                    if (!hasValidSalary(job.pay)) return false;
                 }
 
                 if (activeFilters.remote) {
@@ -1679,7 +1771,7 @@
                         job.city || '',
                         job.source || '',
                         job.tech_stack || '',
-                        hideMoney ? '' : (job.pay || ''),
+                        (hideMoney || !hasValidSalary(job.pay)) ? '' : job.pay,
                         job.notes || '',
                         hideMoney ? '' : (job.salary_asked || ''),
                         job.stage || ''
@@ -1729,6 +1821,43 @@
                 const tB = new Date((b.created_at || '').replace(' ', 'T') + 'Z').getTime() || 0;
                 return tB - tA;
             });
+
+            if (currentTab === 'POSTS') {
+                const filteredPosts = (allCurrentRecruiterPosts || []).filter(post => {
+                    if (activeFilters.salary && !hasValidSalary(post.pay)) return false;
+                    if (activeFilters.remote) {
+                        const loc = (post.location || '') + ' ' + (post.extracted_title || '') + ' ' + (post.post_text || '');
+                        if (!/remote|zdaln/i.test(loc)) return false;
+                    }
+                    if (activeFilters.tricity) {
+                        const loc = (post.location || '') + ' ' + (post.extracted_title || '') + ' ' + (post.post_text || '');
+                        if (!/gda[nń]sk|gdynia|sopot|tr[oó]jmiasto|pomerania|pomorskie/i.test(loc)) return false;
+                    }
+                    if (activeFilters.search) {
+                        const haystack = [
+                            post.extracted_title || '',
+                            post.author_name || '',
+                            post.author_headline || '',
+                            post.company_inferred || '',
+                            post.location || '',
+                            post.tech_stack || '',
+                            post.post_text || '',
+                            (hideMoney || !hasValidSalary(post.pay)) ? '' : (post.pay || '')
+                        ].join(' ').toLowerCase();
+                        const words = activeFilters.search.split(/\s+/).filter(Boolean);
+                        if (!words.every(w => haystack.includes(w))) return false;
+                    }
+                    return true;
+                });
+                renderRecruiterPosts(filteredPosts, isAnyFilterActive);
+                return;
+            }
+
+            const groupDuplicates = document.getElementById('groupDuplicatesToggle')?.checked ?? true;
+            if (groupDuplicates && currentTab === 'NEW') {
+                const presentIds = new Set(filtered.map(j => j.id));
+                filtered = filtered.filter(j => !j.duplicate_of_id || !presentIds.has(j.duplicate_of_id));
+            }
 
             if (currentTab === 'ACCEPTED' && viewMode === 'board') {
                 renderKanbanBoard(filtered, isAnyFilterActive);
@@ -1813,7 +1942,7 @@
 
             jobs.forEach((job) => {
                 const isManualNew = Boolean(job.is_manual) && (job.status === 'NEW' || currentTab === 'NEW');
-                const hasSalary = Boolean(job.pay && job.pay !== 'Not given' && job.pay !== 'brak widełek');
+                const hasSalary = hasValidSalary(job.pay);
                 
                 // Work Mode & Location Analysis
                 const locCombined = `${job.city || ''} ${job.title || ''}`.toLowerCase();
@@ -1851,6 +1980,11 @@
 
                 // Relative Date
                 const relativeDate = formatRelativeDate(job.published_at, job.created_at);
+                const freshBadgeHtml = (job.is_fresh_24h && !job.is_ghost) ? `
+                    <span class="text-[10px] font-semibold px-1.5 py-0.2 rounded-[4px] bg-[#EDFBF4] text-[#1E9E5A] border border-[#C6F6D5] inline-flex items-center gap-0.5 tracking-tight" title="Freshly published (<24h / Today) — apply early!">
+                        <span>⚡ FRESH</span>
+                    </span>
+                ` : '';
 
                 // Match Score Badge
                 const mScore = job.match_score || 0;
@@ -1912,10 +2046,6 @@
                     salaryBlock = `
                         <div class="money-field text-base font-bold text-[#1F2328] tracking-tight leading-none" title="${netTooltip}">${job.pay}</div>
                         ${netText ? `<div class="money-field text-xs text-[#5B6470] mt-1 font-normal cursor-help" title="${netTooltip}">${netText}</div>` : ''}
-                    `;
-                } else {
-                    salaryBlock = `
-                        <div class="money-field text-sm text-[#8C95A0] font-normal leading-none">—</div>
                     `;
                 }
 
@@ -1981,6 +2111,10 @@
                                 <i data-lucide="ban" class="w-3.5 h-3.5"></i>
                                 <span>Wrong</span>
                             </button>
+                            <button onclick="deleteJobWithPrompt(${job.id})" class="h-7 px-2.5 text-xs text-[#5B6470] hover:text-[#C8453B] hover:bg-[#FDF2F1] rounded-[6px] transition-colors font-medium border border-[#E5E3DE] flex items-center gap-1 cursor-pointer" title="Permanently delete offer from database">
+                                <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                                <span>Delete</span>
+                            </button>
                         </div>
                     `;
                 } else if (currentTab === 'WRONG' || (currentTab === 'ALL' && job.status === 'WRONG')) {
@@ -1991,6 +2125,10 @@
                             </button>
                             <button onclick="updateStatus(${job.id}, 'IGNORED')" class="h-7 px-2.5 text-xs text-[#5B6470] hover:text-[#C8453B] hover:bg-[#FDF2F1] rounded-[6px] transition-colors font-medium border border-[#E5E3DE] flex items-center gap-1 cursor-pointer" title="Move to Ignored / Rejected">
                                 Reject
+                            </button>
+                            <button onclick="deleteJobWithPrompt(${job.id})" class="h-7 px-2.5 text-xs text-[#5B6470] hover:text-[#C8453B] hover:bg-[#FDF2F1] rounded-[6px] transition-colors font-medium border border-[#E5E3DE] flex items-center gap-1 cursor-pointer" title="Permanently delete offer from database">
+                                <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                                <span>Delete</span>
                             </button>
                         </div>
                     `;
@@ -2065,13 +2203,14 @@
                         <div class="flex-1 min-w-0">
                             <div class="flex items-center gap-2 flex-wrap">
                                 ${isManualNew ? `<span class="text-[10px] font-semibold px-1.5 py-0.2 rounded-[4px] bg-[#FEF8EC] text-[#D98A00] border border-[#FDE5B5] uppercase">Manual</span>` : ''}
+                                ${freshBadgeHtml}
                                 <a href="${job.url}" target="_blank" class="text-base font-semibold text-[#1F2328] hover:text-[#2F6FEB] transition-colors leading-snug">
                                     ${job.title}
                                 </a>
                             </div>
                             <div class="mt-0.5">
                                 ${job.company ? `
-                                    <button onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${encodeURIComponent(job.company)}'))" class="text-sm text-[#5B6470] hover:text-[#1F2328] font-normal hover:underline text-left cursor-pointer" title="Filter by ${job.company}">
+                                    <button onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${encodeURIComponent(job.company)}'))" class="company-blur-target text-sm text-[#5B6470] hover:text-[#1F2328] font-normal hover:underline text-left cursor-pointer" title="Filter by ${job.company}">
                                         ${job.company}
                                     </button>
                                 ` : ''}
@@ -2090,6 +2229,18 @@
                                 <span class="text-[#8C95A0]">·</span>
                                 <span class="text-[#8C95A0]">${relativeDate}</span>
                                 ${ghostBadgeHtml}
+                                ${(job.also_on && job.also_on.length > 0) ? `
+                                    <span class="text-[#8C95A0]">·</span>
+                                    <span class="inline-flex items-center gap-1 flex-wrap text-[10px] px-1.5 py-0.5 rounded-[4px] bg-[#EEF4FE] text-[#2F6FEB] border border-[#D3E2FD]" title="Same offer also found on other portals">
+                                        Also on: ${job.also_on.map(o => `<a href="${escapeHtml(o.url)}" target="_blank" class="underline hover:text-[#1D4ED8] font-medium">${escapeHtml(o.source)}</a>`).join(', ')}
+                                    </span>
+                                ` : ''}
+                                ${(job.quick_summary && job.quick_summary.length > 0) ? `
+                                    <span class="text-[#8C95A0]">·</span>
+                                    <span class="inline-flex items-center gap-1 flex-wrap">
+                                        ${job.quick_summary.map(p => `<span class="text-[10px] font-medium px-1.5 py-0.5 rounded-[4px] bg-[#F7F6F3] text-[#1F2328] border border-[#E5E3DE]">${escapeHtml(p)}</span>`).join('')}
+                                    </span>
+                                ` : ''}
                                 ${techChipsHtml ? `<span class="text-[#8C95A0]">·</span><span class="inline-flex items-center gap-1 flex-wrap">${techChipsHtml}</span>` : ''}
                             </div>
                         </div>
@@ -2097,7 +2248,7 @@
                         <!-- Right: Prominent Salary, Netto, & Actions -->
                         <div class="flex flex-col items-end flex-shrink-0 text-right">
                             ${salaryBlock}
-                            <div class="mt-2.5">
+                            <div class="${salaryBlock ? 'mt-2.5' : ''}">
                                 ${actionsHtml}
                             </div>
                         </div>
@@ -2143,8 +2294,9 @@
                 }
 
                 stageJobs.forEach(job => {
+                    const isPositivePastApplied = ['Recruiter Screen', 'Tech Interview', 'Offer'].includes(stage);
                     const card = document.createElement('div');
-                    card.className = 'bg-white p-2.5 rounded-[4px] border border-[#E5E3DE] hover:border-[#D5D2CB] transition-colors cursor-grab active:cursor-grabbing text-xs space-y-1.5 group shadow-2xs';
+                    card.className = `bg-white p-2.5 rounded-[4px] border border-[#E5E3DE] hover:border-[#D5D2CB] transition-colors cursor-grab active:cursor-grabbing text-xs space-y-1.5 group shadow-2xs ${isPositivePastApplied ? 'positive-stage-blur-target' : ''}`;
                     card.draggable = true;
                     card.ondragstart = (e) => onDragStart(e, job.id);
 
@@ -2206,7 +2358,7 @@
 
                         <div class="flex items-center gap-1.5 flex-wrap">
                             ${job.company ? `
-                                <button type="button" onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${encodeURIComponent(job.company)}'))" class="text-[#5B6470] hover:text-[#1F2328] font-normal hover:underline text-[11px] truncate max-w-[170px] text-left cursor-pointer">
+                                <button type="button" onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${encodeURIComponent(job.company)}'))" class="company-blur-target text-[#5B6470] hover:text-[#1F2328] font-normal hover:underline text-[11px] truncate max-w-[170px] text-left cursor-pointer">
                                     ${job.company}
                                 </button>
                             ` : ''}
@@ -2216,7 +2368,7 @@
                         </div>
 
                         <div class="space-y-1 text-[11px]">
-                            ${job.pay && job.pay !== 'Not given' ? `
+                            ${hasValidSalary(job.pay) ? `
                                 <div class="money-field font-semibold text-[#1F2328]">${job.pay}</div>
                             ` : ''}
                             ${job.salary_asked ? `<div class="money-field font-medium text-[#2F6FEB]">Asked: ${job.salary_asked}</div>` : ''}
@@ -2622,7 +2774,9 @@
             currentSnapshotJobId = job.id;
 
             document.getElementById('snapViewerTitle').innerText = job.title || 'Offline Offer Snapshot';
-            document.getElementById('snapViewerMeta').innerText = [job.company, job.source, job.city, job.pay].filter(Boolean).join(' · ');
+            const metaParts = [job.company, job.source, job.city];
+            if (hasValidSalary(job.pay)) metaParts.push(job.pay);
+            document.getElementById('snapViewerMeta').innerText = metaParts.filter(Boolean).join(' · ');
             const linkEl = document.getElementById('snapViewerOriginalLink');
             if (linkEl) linkEl.href = job.url || '#';
 
@@ -2692,7 +2846,7 @@
             btn.innerText = `Saving...`;
 
             try {
-                await fetch(`/api/jobs/${jobId}/pipeline`, {
+                const res = await fetch(`/api/jobs/${jobId}/pipeline`, {
                     method: 'PATCH',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -2704,6 +2858,9 @@
                         description_snapshot: snapshot
                     })
                 });
+                if (!res.ok) {
+                    throw new Error(`HTTP ${res.status}`);
+                }
 
                 closeJobDetailsModal();
                 fetchJobs();
@@ -2721,6 +2878,39 @@
             await updateStatus(jobId, newStatus);
         }
 
+        async function deleteJobWithPrompt(jobId, closeModalOnSuccess = false) {
+            if (!jobId) return;
+            const job = allCurrentJobs.find(j => j.id == jobId);
+            const label = job ? `"${job.title}"${job.company ? ` (${job.company})` : ''}` : `Offer #${jobId}`;
+            const confirmed = window.confirm(
+                `⚠️ Permanent Delete Warning\n\nAre you sure you want to permanently delete ${label} and all its notes, snapshot, and timeline history from the database?\n\nThis action cannot be undone. (Tip: If the offer is still active on a portal and you don't want it re-imported on future scans, use "Ignore" or "Wrong" instead.)`
+            );
+            if (!confirmed) return;
+
+            const btn = document.getElementById('modalDeleteBtn');
+            if (btn) btn.disabled = true;
+
+            try {
+                const res = await fetch(`/api/jobs/${jobId}`, { method: 'DELETE' });
+                if (!res.ok) {
+                    throw new Error(`HTTP ${res.status}`);
+                }
+                if (closeModalOnSuccess) {
+                    closeJobDetailsModal();
+                }
+                await fetchJobs();
+            } catch (e) {
+                alert("Failed to delete offer: " + e.message);
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        }
+
+        async function deleteJobFromModal() {
+            const jobId = document.getElementById('modalJobId').value;
+            await deleteJobWithPrompt(jobId, true);
+        }
+
         // ==========================================
         // PIPELINE IN-CARD UPDATES
         // ==========================================
@@ -2733,6 +2923,14 @@
 
         async function updatePipelineStage(jobId, newStage, refetch = true) {
             try {
+                const res = await fetch(`/api/jobs/${jobId}/pipeline`, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ stage: newStage })
+                });
+                if (!res.ok) {
+                    throw new Error(`HTTP ${res.status}`);
+                }
                 const job = allCurrentJobs.find(j => j.id == jobId);
                 if (job) {
                     if (job.stage !== newStage) {
@@ -2742,11 +2940,6 @@
                     job.stage = newStage;
                     job.is_manual = 0;
                 }
-                await fetch(`/api/jobs/${jobId}/pipeline`, {
-                    method: 'PATCH',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ stage: newStage })
-                });
                 
                 if (refetch) {
                     fetchJobs();
@@ -2756,6 +2949,7 @@
                 }
             } catch (e) {
                 alert("Failed to update pipeline stage: " + e.message);
+                fetchJobs();
             }
         }
 
@@ -2766,7 +2960,7 @@
             const statusEl = document.getElementById(`save-status-${jobId}`);
 
             try {
-                await fetch(`/api/jobs/${jobId}/pipeline`, {
+                const res = await fetch(`/api/jobs/${jobId}/pipeline`, {
                     method: 'PATCH',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -2775,6 +2969,9 @@
                         notes: notes
                     })
                 });
+                if (!res.ok) {
+                    throw new Error(`HTTP ${res.status}`);
+                }
                 if (statusEl) {
                     statusEl.classList.remove('hidden');
                     setTimeout(() => {
@@ -2796,19 +2993,23 @@
         async function updateStatus(jobId, newStatus) {
             const statusPayload = (newStatus === 'ACCEPTED') ? 'APPLIED' : newStatus;
             try {
+                const res = await fetch(`/api/jobs/${jobId}/status`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ status: statusPayload })
+                });
+                if (!res.ok) {
+                    throw new Error(`HTTP ${res.status}`);
+                }
                 const job = allCurrentJobs.find(j => j.id == jobId);
                 if (job) {
                     job.status = statusPayload;
                     job.is_manual = 0;
                 }
-                await fetch(`/api/jobs/${jobId}/status`, {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ status: statusPayload })
-                });
                 fetchJobs(); 
             } catch (e) {
-                alert("Failed to update status.");
+                alert("Failed to update status: " + e.message);
+                fetchJobs();
             }
         }
 
@@ -2890,7 +3091,7 @@
                     if (data.city) {
                         document.getElementById('addJobCity').value = data.city;
                     }
-                    if (data.pay && data.pay !== 'Not given') {
+                    if (hasValidSalary(data.pay)) {
                         document.getElementById('addJobPay').value = data.pay;
                     }
                     if (data.contract_type) {
@@ -2997,6 +3198,88 @@
         let scraperPollInterval = null;
         let isScrapingDeep = false;
         let liveTargetProgress = 0;
+        let isManualScanActive = false;
+        let wasBackgroundScanRunning = false;
+
+        async function monitorBackgroundScan() {
+            if (isManualScanActive) return;
+            try {
+                const res = await fetch('/api/scraper/status');
+                if (!res.ok) return;
+                const state = await res.json();
+
+                const loadingState = document.getElementById('loadingState');
+                const progressBar = document.getElementById('progressBar');
+                const progressPercent = document.getElementById('progressPercent');
+                const progressTitle = document.getElementById('progressTitle');
+                const progressTime = document.getElementById('progressTime');
+                const lastCheckedVal = document.getElementById('lastCheckedVal');
+                const lastCheckedDot = document.querySelector('#lastCheckedContainer > span:first-child');
+
+                if (state && state.is_running) {
+                    wasBackgroundScanRunning = true;
+                    const scannedEl = document.getElementById('liveCounterScanned');
+                    const passedEl = document.getElementById('liveCounterPassed');
+                    const autoEl = document.getElementById('liveCounterAuto');
+                    const otherEl = document.getElementById('liveCounterOther');
+                    const portalEl = document.getElementById('liveCurrentPortal');
+                    const jobEl = document.getElementById('liveCurrentJob');
+
+                    if (scannedEl && state.scanned !== undefined) scannedEl.innerText = state.scanned;
+                    if (passedEl && state.passed !== undefined) passedEl.innerText = state.passed;
+                    if (autoEl && state.automation_rejected !== undefined) autoEl.innerText = state.automation_rejected;
+                    if (otherEl && (state.other_rejected !== undefined || state.duplicates !== undefined)) {
+                        otherEl.innerText = (state.other_rejected || 0) + (state.duplicates || 0);
+                    }
+                    if (portalEl && state.current_portal) portalEl.innerText = state.current_portal;
+                    if (jobEl && state.current_job) jobEl.innerText = state.current_job;
+
+                    let pct = 5;
+                    if (state.total_portals && state.total_portals > 0) {
+                        const totalP = state.total_portals;
+                        const pIdx = state.portal_index || 0;
+                        if (pIdx > 0) {
+                            const slice = 100 / totalP;
+                            const base = ((pIdx - 1) / totalP) * 100;
+                            pct = Math.min(95, base + (slice * 0.75));
+                        }
+                    }
+                    if (progressBar) progressBar.style.width = `${pct.toFixed(0)}%`;
+                    if (progressPercent) progressPercent.innerText = `${Math.floor(pct)}%`;
+                    if (progressTime) progressTime.innerText = 'Background scan';
+                    if (progressTitle) {
+                        if (state.total_portals > 1 && state.current_portal && state.portal_index > 0) {
+                            progressTitle.innerText = `Background Scan: ${state.current_portal.toUpperCase()} (${state.portal_index}/${state.total_portals})...`;
+                        } else if (state.current_portal) {
+                            progressTitle.innerText = `Background Scan: ${state.current_portal.toUpperCase()}...`;
+                        } else {
+                            progressTitle.innerText = `Background Scan running...`;
+                        }
+                    }
+                    if (loadingState) {
+                        loadingState.classList.remove('hidden');
+                        loadingState.classList.add('flex');
+                    }
+                    if (lastCheckedVal) lastCheckedVal.innerText = 'Scanning in background...';
+                    if (lastCheckedDot) lastCheckedDot.className = 'w-1.5 h-1.5 rounded-full bg-[#2F6FEB] animate-pulse';
+                } else if (wasBackgroundScanRunning) {
+                    wasBackgroundScanRunning = false;
+                    if (loadingState) {
+                        loadingState.classList.add('hidden');
+                        loadingState.classList.remove('flex');
+                    }
+                    if (progressBar) progressBar.style.width = '0%';
+                    if (lastCheckedDot) lastCheckedDot.className = 'w-1.5 h-1.5 rounded-full bg-[#1E9E5A]';
+                    await loadSettings();
+                    await fetchJobs();
+                    await updateTabCounts();
+                    showRefreshToast('Background scan finished!');
+                }
+            } catch (e) {}
+        }
+
+        monitorBackgroundScan();
+        setInterval(monitorBackgroundScan, 2500);
 
         async function pollScraperStatus() {
             try {
@@ -3098,6 +3381,7 @@
         }
 
         async function refreshJobs(portal, deep = false) {
+            isManualScanActive = true;
             disableButtons(true);
             isScrapingDeep = deep;
             dismissSummaryBanner();
@@ -3181,12 +3465,16 @@
                 const deepParam = deep ? '&deep=true' : '';
                 const resp = await fetch(`/api/refresh?portal=${portal}${deepParam}`, { method: 'POST' });
                 const result = await resp.json();
-                completionMsg = result.message || "";
-                scrapeSummary = result.summary || null;
-                if (result.last_scan_time) {
-                    updateLastChecked(result.last_scan_time);
+                if (!resp.ok) {
+                    completionMsg = result.detail || `HTTP ${resp.status}`;
                 } else {
-                    loadSettings();
+                    completionMsg = result.message || "";
+                    scrapeSummary = result.summary || null;
+                    if (result.last_scan_time) {
+                        updateLastChecked(result.last_scan_time);
+                    } else {
+                        loadSettings();
+                    }
                 }
             } catch(e) {
                 completionMsg = "Scraper error: " + e.message;
@@ -3202,6 +3490,7 @@
             progressTitle.innerText = `Complete`;
             
             setTimeout(() => {
+                isManualScanActive = false;
                 loadingState.classList.add('hidden');
                 loadingState.classList.remove('flex');
                 progressBar.style.width = '0%';
@@ -3242,7 +3531,7 @@
         function switchTab(tab) {
             currentTab = tab;
             
-            ['ALL', 'NEW', 'ACCEPTED', 'IGNORED', 'WRONG'].forEach(t => {
+            ['ALL', 'NEW', 'ACCEPTED', 'IGNORED', 'WRONG', 'POSTS'].forEach(t => {
                 const el = document.getElementById(`tab-${t}`);
                 if (el) {
                     if (t === tab) {
@@ -3275,6 +3564,532 @@
             }
 
             fetchJobs();
+        }
+
+        // ==========================================
+        // LinkedIn Recruiter Posts (Last 24h) Logic
+        // ==========================================
+        let recruiterPostsIncludeDismissed = false;
+
+        function escapeHtml(str) {
+            if (str === null || str === undefined) return '';
+            return String(str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        let recruiterPostsCookieWarning = '';
+
+        async function fetchRecruiterPosts() {
+            const listEl = document.getElementById('jobList');
+            const spinner = document.getElementById('simpleSpinner');
+            const loadingState = document.getElementById('loadingState');
+            if (loadingState && loadingState.classList.contains('hidden')) {
+                listEl.innerHTML = '';
+                spinner.classList.remove('hidden');
+            }
+            try {
+                const statusParam = recruiterPostsIncludeDismissed ? 'DISMISSED' : 'ACTIVE';
+                const res = await fetch(`/api/recruiter-posts?status=${encodeURIComponent(statusParam)}`);
+                const posts = await res.json();
+                allCurrentRecruiterPosts = Array.isArray(posts) ? posts : [];
+                spinner.classList.add('hidden');
+                updateTabCounts();
+                applyFilters();
+            } catch (e) {
+                console.error('fetchRecruiterPosts error:', e);
+                spinner.classList.add('hidden');
+                listEl.innerHTML = '<div class="text-center text-[#C8453B] mt-10 text-xs font-medium">Error loading recruiter posts.</div>';
+            }
+        }
+
+        async function scanRecruiterPosts(hours = 24) {
+            const btn = document.getElementById('scanPostsBtn');
+            const inlineBtn = document.getElementById('inlineScanPostsBtn');
+            if (btn) {
+                btn.disabled = true;
+                btn.classList.add('opacity-60');
+            }
+            if (inlineBtn) {
+                inlineBtn.disabled = true;
+                inlineBtn.classList.add('opacity-60');
+            }
+            if (currentTab !== 'POSTS') {
+                switchTab('POSTS');
+            }
+
+            const loadingState = document.getElementById('loadingState');
+            const progressBar = document.getElementById('progressBar');
+            const progressPercent = document.getElementById('progressPercent');
+            const progressTitle = document.getElementById('progressTitle');
+            const progressTime = document.getElementById('progressTime');
+            const portalEl = document.getElementById('liveCurrentPortal');
+            const jobEl = document.getElementById('liveCurrentJob');
+
+            let postProgressTimer = null;
+            let postPollTimer = null;
+            isManualScanActive = true;
+
+            try {
+                if (loadingState) {
+                    loadingState.classList.remove('hidden');
+                    loadingState.classList.add('flex');
+                }
+                if (progressTitle) progressTitle.innerText = `Scanning LinkedIn Posts (${hours}h)...`;
+                if (portalEl) portalEl.innerText = 'LI POSTS';
+                if (jobEl) jobEl.innerText = `Searching LinkedIn feed posts from last ${hours}h...`;
+                if (progressTime) progressTime.innerText = 'Est. ~20s';
+                if (progressBar) progressBar.style.width = '5%';
+                if (progressPercent) progressPercent.innerText = '5%';
+
+                let simPct = 5;
+                postProgressTimer = setInterval(() => {
+                    simPct = Math.min(95, simPct + 2.5);
+                    if (progressBar) progressBar.style.width = `${simPct.toFixed(0)}%`;
+                    if (progressPercent) progressPercent.innerText = `${Math.floor(simPct)}%`;
+                }, 500);
+                postPollTimer = setInterval(pollScraperStatus, 500);
+
+                const res = await fetch(`/api/recruiter-posts/scan?hours=${encodeURIComponent(hours)}`, { method: 'POST' });
+                const data = await res.json();
+                if (!res.ok) {
+                    showRefreshToast(data.detail || 'Could not scan LinkedIn recruiter posts.');
+                } else {
+                    if (data.cookie_expired) {
+                        applyLinkedInCookieUI({ configured: true, valid: false, expired: true });
+                        recruiterPostsCookieWarning = 'Ciasteczko LinkedIn (li_at) wygasło — skanowanie Recruiter Posts oraz zalogowany skan LinkedIn są nieaktywne. Zaktualizuj li_at w Settings.';
+                    } else if (!data.cookie_used) {
+                        applyLinkedInCookieUI({ configured: false, valid: false, expired: false });
+                        recruiterPostsCookieWarning = 'No LinkedIn li_at cookie configured in Settings — add li_at in Settings for live LinkedIn feed post search.';
+                    } else {
+                        applyLinkedInCookieUI({ configured: true, valid: true, expired: false });
+                        recruiterPostsCookieWarning = '';
+                    }
+                    showRefreshToast(data.message || `Scan complete (${hours}h).`);
+                }
+            } catch (err) {
+                console.error('scanRecruiterPosts error:', err);
+                showRefreshToast('Network error while scanning LinkedIn recruiter posts.');
+            } finally {
+                isManualScanActive = false;
+                if (postProgressTimer) clearInterval(postProgressTimer);
+                if (postPollTimer) clearInterval(postPollTimer);
+                if (loadingState) {
+                    loadingState.classList.add('hidden');
+                    loadingState.classList.remove('flex');
+                }
+                if (progressBar) progressBar.style.width = '0%';
+                if (btn) {
+                    btn.disabled = false;
+                    btn.classList.remove('opacity-60');
+                }
+                if (inlineBtn) {
+                    inlineBtn.disabled = false;
+                    inlineBtn.classList.remove('opacity-60');
+                }
+                await fetchRecruiterPosts();
+                await updateTabCounts();
+            }
+        }
+
+        async function addRecruiterPostByUrl() {
+            const input = document.getElementById('recruiterPostUrlInput');
+            const statusEl = document.getElementById('recruiterPostAddStatus');
+            const rawUrl = (input?.value || '').trim();
+            if (!rawUrl) {
+                if (statusEl) {
+                    statusEl.textContent = 'Paste a LinkedIn post URL (e.g. https://www.linkedin.com/feed/update/urn:li:activity:...)';
+                    statusEl.className = 'text-[11px] text-[#C8453B] mt-1';
+                }
+                return;
+            }
+            if (statusEl) {
+                statusEl.textContent = 'Fetching LinkedIn post & decoding Snowflake timestamp...';
+                statusEl.className = 'text-[11px] text-[#2F6FEB] mt-1';
+            }
+            try {
+                const res = await fetch('/api/recruiter-posts/add-url', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ url: rawUrl, force: true })
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    if (statusEl) {
+                        statusEl.textContent = data.detail || 'Failed to add post URL.';
+                        statusEl.className = 'text-[11px] text-[#C8453B] mt-1';
+                    }
+                    return;
+                }
+                if (input) input.value = '';
+                let note = data.message || 'Recruiter post added!';
+                if (data.passed_strict_filter === false && data.strict_reject_reason) {
+                    note += ` (Note: auto-filter flagged "${data.strict_reject_reason}", added via manual override)`;
+                }
+                showRefreshToast(note);
+                await fetchRecruiterPosts();
+                await updateTabCounts();
+            } catch (e) {
+                if (statusEl) {
+                    statusEl.textContent = 'Error connecting to server.';
+                    statusEl.className = 'text-[11px] text-[#C8453B] mt-1';
+                }
+            }
+        }
+
+        async function copyRecruiterMessage(postId) {
+            const post = (allCurrentRecruiterPosts || []).find(p => p.id === postId);
+            if (!post) return;
+            const role = post.extracted_title || post.extracted_role || 'Manual QA / Tester';
+            const authorRaw = (post.author_name || '').trim();
+            const firstName = (authorRaw && authorRaw !== 'LinkedIn Recruiter') ? authorRaw.split(/\s+/)[0] : '';
+            const text = (post.post_text || '').trim();
+            const isPolish = /[ąćęłńóśźż]|szukam|praca|zdalna|testera|doświadczenia/i.test(text);
+            const skills = (post.tech_stack || '')
+                .split(',')
+                .map(s => s.trim())
+                .filter(Boolean)
+                .slice(0, 3);
+            const skillClausePl = skills.length ? ` (m.in. ${skills.join(', ')})` : '';
+            const skillClauseEn = skills.length ? ` (including ${skills.join(', ')})` : '';
+
+            const msg = isPolish
+                ? `Cześć${firstName ? ' ' + firstName : ''}, widziałem Twój post dotyczący roli ${role}. Mam doświadczenie w testach manualnych${skillClausePl} i chętnie porozmawiam o szczegółach. Czy możemy wymienić kilka wiadomości lub zdzwonić się na krótką rozmowę? Pozdrawiam!`
+                : `Hi${firstName ? ' ' + firstName : ''}, I saw your post about the ${role} role. I have hands-on experience in manual QA${skillClauseEn} and would be glad to discuss the details. Would you be open to a quick chat? Best regards!`;
+
+            try {
+                await navigator.clipboard.writeText(msg);
+                showRefreshToast(`Skopiowano wiadomość do rekrutera (${firstName || 'LinkedIn'})!`);
+            } catch (e) {
+                prompt('Skopiuj wiadomość do rekrutera:', msg);
+            }
+        }
+
+        async function promoteRecruiterPost(postId, targetStatus = 'APPLIED') {
+            try {
+                const res = await fetch(`/api/recruiter-posts/${postId}/promote`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ target_status: targetStatus, target_stage: 'To Apply' })
+                });
+                const data = await res.json();
+                if (res.ok) {
+                    showRefreshToast(data.message || 'Promoted to job tracker!');
+                    await fetchRecruiterPosts();
+                    await updateTabCounts();
+                } else {
+                    showRefreshToast(data.detail || 'Could not promote post.');
+                }
+            } catch (e) {
+                showRefreshToast('Error promoting recruiter post.');
+            }
+        }
+
+        async function updateRecruiterPostStatus(postId, newStatus) {
+            try {
+                const res = await fetch(`/api/recruiter-posts/${postId}/status`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ status: newStatus })
+                });
+                if (res.ok) {
+                    await fetchRecruiterPosts();
+                    await updateTabCounts();
+                }
+            } catch (e) {}
+        }
+
+        async function deleteRecruiterPost(postId) {
+            try {
+                const res = await fetch(`/api/recruiter-posts/${postId}`, { method: 'DELETE' });
+                if (res.ok) {
+                    await fetchRecruiterPosts();
+                    await updateTabCounts();
+                }
+            } catch (e) {}
+        }
+
+        function formatPostAgeBadge(hoursAgo, postedAt) {
+            if (hoursAgo !== null && hoursAgo !== undefined && !isNaN(hoursAgo)) {
+                if (hoursAgo < 0) {
+                    return { label: `Posted recently (${postedAt || ''})`, isFresh: true };
+                }
+                if (hoursAgo < 1) {
+                    const mins = Math.max(1, Math.round(hoursAgo * 60));
+                    return { label: `${mins}m ago`, isFresh: true };
+                }
+                if (hoursAgo <= 24) {
+                    return { label: `${hoursAgo.toFixed(1)}h ago`, isFresh: true };
+                }
+                const days = Math.floor(hoursAgo / 24);
+                return { label: `${days}d ${Math.round(hoursAgo % 24)}h ago`, isFresh: false };
+            }
+            return { label: postedAt || 'Unknown time', isFresh: false };
+        }
+
+        function toggleRecruiterPostExpand(postId, btnEl) {
+            const el = document.getElementById(`postTextPreview-${postId}`);
+            const post = (allCurrentRecruiterPosts || []).find(p => Number(p.id) === Number(postId));
+            if (!el || !post) return;
+            const fullText = post.post_text || '';
+            const previewText = fullText.length > 280 ? fullText.slice(0, 280) + '…' : fullText;
+            if (el.dataset.expanded === '1') {
+                el.textContent = previewText;
+                el.dataset.expanded = '0';
+                if (btnEl) btnEl.textContent = 'Show more';
+            } else {
+                el.textContent = fullText;
+                el.dataset.expanded = '1';
+                if (btnEl) btnEl.textContent = 'Show less';
+            }
+        }
+
+        function renderRecruiterPosts(posts, isFiltered = false) {
+            const listEl = document.getElementById('jobList');
+            if (!listEl) return;
+            listEl.innerHTML = '';
+
+            // Compact Top Control Bar matching the rest of the app
+            const topBar = document.createElement('div');
+            topBar.className = 'px-4 py-2.5 sm:px-5 bg-white border-b border-[#E5E3DE] flex flex-col gap-1.5';
+            topBar.innerHTML = `
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex items-center gap-1.5 flex-1 min-w-[240px]">
+                        <input type="text" id="recruiterPostUrlInput" onkeydown="if(event.key==='Enter') addRecruiterPostByUrl();" placeholder="Paste LinkedIn post URL (/posts/..., urn:li:activity:..., or lnkd.in/...)..." class="flex-1 max-w-md h-7 bg-[#F7F6F3] border border-[#E5E3DE] rounded-[6px] px-2.5 text-xs text-[#1F2328] placeholder-[#8C95A0] focus:bg-white focus:outline-none focus:ring-1 focus:ring-[#2F6FEB] focus:border-[#2F6FEB]" />
+                        <button onclick="addRecruiterPostByUrl()" class="h-7 px-2.5 rounded-[6px] border border-[#E5E3DE] bg-white hover:bg-[#F2F1ED] text-[#1F2328] text-xs font-medium flex items-center gap-1 cursor-pointer transition-colors flex-shrink-0">
+                            <i data-lucide="plus" class="w-3.5 h-3.5 text-[#5B6470]"></i>
+                            <span>Add Post</span>
+                        </button>
+                    </div>
+                    <div class="flex items-center gap-1.5 flex-wrap">
+                        <button onclick="scanRecruiterPosts(24)" id="inlineScanPostsBtn" class="h-7 px-2.5 rounded-[6px] border border-[#E5E3DE] bg-white hover:bg-[#F2F1ED] text-[#1F2328] text-xs font-medium flex items-center gap-1 cursor-pointer transition-colors shadow-2xs">
+                            <i data-lucide="refresh-cw" class="w-3 h-3 text-[#5B6470]"></i>
+                            <span>Scan 24h</span>
+                        </button>
+                        <button onclick="scanRecruiterPosts(72)" class="h-7 px-2.5 rounded-[6px] border border-[#E5E3DE] bg-white hover:bg-[#F2F1ED] text-[#5B6470] hover:text-[#1F2328] text-xs font-medium cursor-pointer transition-colors" title="Scan posts from the last 72 hours">
+                            72h
+                        </button>
+                        <button onclick="scanRecruiterPosts(168)" class="h-7 px-2.5 rounded-[6px] border border-[#E5E3DE] bg-white hover:bg-[#F2F1ED] text-[#5B6470] hover:text-[#1F2328] text-xs font-medium cursor-pointer transition-colors" title="Scan posts from the last 7 days">
+                            7d
+                        </button>
+                        <button onclick="recruiterPostsIncludeDismissed = !recruiterPostsIncludeDismissed; fetchRecruiterPosts();" class="h-7 px-2.5 rounded-[6px] border border-[#E5E3DE] ${recruiterPostsIncludeDismissed ? 'filter-chip-active' : 'bg-white text-[#5B6470] hover:text-[#1F2328]'} text-xs font-medium cursor-pointer transition-colors">
+                            ${recruiterPostsIncludeDismissed ? 'Dismissed' : 'Show Dismissed'}
+                        </button>
+                    </div>
+                </div>
+                <div id="recruiterPostAddStatus" class="hidden"></div>
+                ${recruiterPostsCookieWarning ? `
+                <div class="px-3 py-2 rounded-[6px] bg-[#FFF8EB] border border-[#F0D699] text-[#7A4F01] text-xs flex items-center justify-between gap-2">
+                    <div class="flex items-center gap-2">
+                        <i data-lucide="alert-triangle" class="w-4 h-4 text-[#B86E00] flex-shrink-0"></i>
+                        <span>${escapeHtml(recruiterPostsCookieWarning)}</span>
+                    </div>
+                    <button onclick="openSettingsModal()" class="px-2 py-1 rounded-[5px] bg-white border border-[#E5E3DE] hover:bg-[#F2F1ED] text-[#1F2328] font-medium text-[11px] flex-shrink-0 cursor-pointer">Open Settings</button>
+                </div>` : ''}
+            `;
+            listEl.appendChild(topBar);
+
+            if (!posts || posts.length === 0) {
+                const emptyDiv = document.createElement('div');
+                if (isFiltered) {
+                    emptyDiv.className = 'text-center py-12 bg-white rounded-none border-b border-[#E5E3DE]';
+                    emptyDiv.innerHTML = `
+                        <i data-lucide="filter" class="w-6 h-6 text-[#8C95A0] mx-auto mb-2"></i>
+                        <div class="text-sm font-semibold text-[#1F2328]">No offers match your current filter selection.</div>
+                        <div class="mt-2">
+                            <button onclick="clearAllFilters()" class="text-xs text-[#2F6FEB] hover:underline font-medium cursor-pointer">Reset all active filters</button>
+                        </div>
+                    `;
+                } else {
+                    emptyDiv.className = 'w-full text-center py-16 bg-white rounded-none border-b border-[#E5E3DE]';
+                    const emptyTitle = recruiterPostsIncludeDismissed ? 'No dismissed posts in queue' : 'No offers in Recruiter Posts queue';
+                    const emptySub = recruiterPostsIncludeDismissed
+                        ? 'Click "Dismissed" above to return to active recruiter posts.'
+                        : 'Click "Scan 24h" above or paste a LinkedIn post URL to add an offer.';
+                    emptyDiv.innerHTML = `
+                        <i data-lucide="inbox" class="w-7 h-7 text-[#8C95A0] mx-auto mb-2 opacity-60"></i>
+                        <div class="text-sm font-semibold text-[#1F2328]">${emptyTitle}</div>
+                        <div class="text-xs text-[#5B6470] mt-1">${emptySub}</div>
+                    `;
+                }
+                listEl.appendChild(emptyDiv);
+                renderLucide();
+                return;
+            }
+
+            posts.forEach(post => {
+                const isDismissed = post.status === 'DISMISSED';
+                const ageInfo = formatPostAgeBadge(post.hours_ago, post.posted_at);
+                const freshBadgeHtml = ageInfo.isFresh ? `
+                    <span class="text-[10px] font-semibold px-1.5 py-0.2 rounded-[4px] bg-[#EDFBF4] text-[#1E9E5A] border border-[#C6F6D5] inline-flex items-center gap-0.5 tracking-tight" title="Freshly published (<24h)">
+                        <span>⚡ FRESH</span>
+                    </span>
+                ` : '';
+
+                // Work Mode & Location Analysis matching renderJobs
+                const locRaw = post.location || 'Remote';
+                const locCombined = `${locRaw} ${post.extracted_title || ''} ${post.post_text || ''}`.toLowerCase();
+                const isRemote = /remote|zdaln/i.test(locCombined);
+                const isHybrid = /hybryd|hybrid/i.test(locCombined);
+
+                let workModeDot = '';
+                if (isRemote) {
+                    workModeDot = `<span class="inline-block w-2 h-2 rounded-full bg-[#1E9E5A] flex-shrink-0" title="100% Remote"></span>`;
+                } else if (isHybrid) {
+                    workModeDot = `<span class="inline-block w-2 h-2 rounded-full bg-[#D98A00] flex-shrink-0" title="Hybrid"></span>`;
+                } else {
+                    workModeDot = `<span class="inline-block w-2 h-2 rounded-full bg-[#8C95A0] flex-shrink-0" title="Stationary"></span>`;
+                }
+
+                const metaParts = [];
+                if (isRemote && isHybrid) metaParts.push('Hybrid / Remote');
+                else if (isRemote) metaParts.push('Remote');
+                else if (isHybrid) metaParts.push('Hybrid');
+                else metaParts.push('On-site');
+
+                const contractLabel = (post.contract_type && post.contract_type !== 'Not given')
+                    ? post.contract_type
+                    : ((calculateNetTakeHome(post.pay, post.contract_type)?.contract_type) || 'B2B / UoP');
+                metaParts.push(contractLabel);
+
+                if (locRaw && !/remote|zdaln/i.test(locRaw)) {
+                    metaParts.push(locRaw.replace(/\s*\/\s*Remote/i, '').trim());
+                } else if (locRaw && /remote/i.test(locRaw) && locRaw.length > 7) {
+                    metaParts.push(locRaw.replace(/\s*\/\s*Remote/i, '').trim());
+                }
+                const metaTextLine = metaParts.filter(Boolean).join(' · ');
+
+                const sourceBadgeStyle = SOURCE_BADGES['LinkedIn'] || 'bg-[#F3F4F6] text-[#374151] border border-[#E5E7EB]';
+
+                // Tech Stack Chips matching renderJobs
+                const stackTags = (post.tech_stack || '').split(',').map(s => s.trim()).filter(Boolean);
+                const techChipsHtml = stackTags.slice(0, 5).map(tag => `
+                    <button type="button" onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${encodeURIComponent(tag)}'))" class="text-[11px] font-normal px-1.5 py-0.2 rounded-[4px] bg-[#F7F6F3] text-[#5B6470] hover:text-[#1F2328] border border-[#E5E3DE] cursor-pointer transition-colors" title="Filter by ${escapeHtml(tag)}">
+                        ${escapeHtml(tag)}
+                    </button>
+                `).join('');
+
+                // Prominent Salary Block matching renderJobs
+                const hasSalary = !hideMoney && hasValidSalary(post.pay);
+                let salaryBlock = '';
+                if (hasSalary) {
+                    const net = calculateNetTakeHome(post.pay, post.contract_type);
+                    const netText = net ? `~${net.net_monthly.toLocaleString('pl-PL').replace(/\s/g, ' ')} zł netto (${net.contract_type})` : '';
+                    const netTooltip = net?.tooltip || '';
+                    salaryBlock = `
+                        <div class="money-field text-base font-bold text-[#1F2328] tracking-tight leading-none" title="${escapeHtml(netTooltip)}">${escapeHtml(post.pay)}</div>
+                        ${netText ? `<div class="money-field text-xs text-[#5B6470] mt-1 font-normal cursor-help" title="${escapeHtml(netTooltip)}">${escapeHtml(netText)}</div>` : ''}
+                    `;
+                }
+
+                // Author & Company line matching renderJobs
+                const companyOrAuthor = post.company_inferred || post.author_name || 'LinkedIn Recruiter';
+                const secondaryAuthor = (post.company_inferred && post.author_name) ? post.author_name : (post.author_headline || '');
+
+                // Post snippet
+                const postText = (post.post_text || '').trim();
+                const previewText = postText.length > 280 ? postText.slice(0, 280) + '…' : postText;
+
+                // Actions matching renderJobs
+                let actionsHtml = '';
+                if (!isDismissed) {
+                    actionsHtml = `
+                        <div class="flex items-center gap-1.5">
+                            <button onclick="copyRecruiterMessage(${post.id})" class="text-[#5B6470] hover:text-[#2F6FEB] hover:bg-[#EEF4FE] text-xs font-medium px-2 py-1.5 rounded-[6px] transition-colors flex items-center gap-1 cursor-pointer" title="Copy quick LinkedIn message to recruiter">
+                                <i data-lucide="message-square" class="w-3.5 h-3.5"></i>
+                                <span>Message</span>
+                            </button>
+                            <button onclick="promoteRecruiterPost(${post.id}, 'APPLIED')" class="bg-[#1E9E5A] hover:bg-[#17834A] text-white text-xs font-medium px-2.5 py-1.5 rounded-[6px] transition-colors flex items-center gap-1 shadow-2xs cursor-pointer" title="Accept offer (Move to Accepted)">
+                                <i data-lucide="check" class="w-3.5 h-3.5 text-white"></i>
+                                <span>Accept</span>
+                            </button>
+                            <button onclick="promoteRecruiterPost(${post.id}, 'NEW')" class="text-[#5B6470] hover:text-[#1F2328] hover:bg-[#F2F1ED] text-xs font-medium px-2 py-1.5 rounded-[6px] transition-colors cursor-pointer" title="Move to NEW queue">
+                                To New
+                            </button>
+                            <button onclick="updateRecruiterPostStatus(${post.id}, 'DISMISSED')" class="text-[#5B6470] hover:text-[#C8453B] hover:bg-[#FDF2F1] text-xs font-medium px-2 py-1.5 rounded-[6px] transition-colors cursor-pointer" title="Reject / Dismiss post">
+                                Reject
+                            </button>
+                        </div>
+                    `;
+                } else {
+                    actionsHtml = `
+                        <div class="flex items-center gap-1.5">
+                            <button onclick="promoteRecruiterPost(${post.id}, 'APPLIED')" class="bg-[#1E9E5A] hover:bg-[#17834A] text-white text-xs font-medium px-2.5 py-1.5 rounded-[6px] transition-colors flex items-center gap-1 shadow-2xs cursor-pointer" title="Accept offer (Move to Accepted)">
+                                <i data-lucide="check" class="w-3.5 h-3.5 text-white"></i>
+                                <span>Accept</span>
+                            </button>
+                            <button onclick="updateRecruiterPostStatus(${post.id}, 'NEW')" class="h-7 px-2.5 text-xs text-[#5B6470] hover:text-[#1F2328] hover:bg-[#F2F1ED] rounded-[6px] transition-colors font-medium border border-[#E5E3DE] cursor-pointer" title="Restore to active posts">
+                                Restore
+                            </button>
+                            <button onclick="deleteRecruiterPost(${post.id})" class="h-7 px-2.5 text-xs text-[#5B6470] hover:text-[#C8453B] hover:bg-[#FDF2F1] rounded-[6px] transition-colors font-medium border border-[#E5E3DE] flex items-center gap-1 cursor-pointer" title="Permanently delete post">
+                                <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                                <span>Delete</span>
+                            </button>
+                        </div>
+                    `;
+                }
+
+                const card = document.createElement('div');
+                card.className = `job-card px-4 py-3 sm:px-5 sm:py-3.5 flex flex-col group w-full`;
+
+                card.innerHTML = `
+                    <div class="flex items-start justify-between gap-4 w-full">
+                        <div class="flex-1 min-w-0">
+                            <div class="flex items-center gap-2 flex-wrap">
+                                ${freshBadgeHtml}
+                                <a href="${escapeHtml(post.post_url || '#')}" target="_blank" rel="noopener noreferrer" class="text-base font-semibold text-[#1F2328] hover:text-[#2F6FEB] transition-colors leading-snug">
+                                    ${escapeHtml(post.extracted_title || 'Manual QA / Tester')}
+                                </a>
+                            </div>
+                            <div class="mt-0.5 flex items-center gap-1.5 text-sm text-[#5B6470] flex-wrap">
+                                <button onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${encodeURIComponent(companyOrAuthor)}'))" class="company-blur-target text-sm text-[#5B6470] hover:text-[#1F2328] font-normal hover:underline text-left cursor-pointer" title="Filter by ${escapeHtml(companyOrAuthor)}">
+                                    ${escapeHtml(companyOrAuthor)}
+                                </button>
+                                ${secondaryAuthor ? `<span class="text-[#8C95A0]">·</span><span class="text-xs text-[#8C95A0] truncate max-w-md">${escapeHtml(secondaryAuthor)}</span>` : ''}
+                            </div>
+
+                            <div class="mt-2 flex items-center gap-2 text-xs text-[#5B6470] flex-wrap leading-none">
+                                <span class="text-[11px] font-medium px-1.5 py-0.5 rounded-[4px] ${sourceBadgeStyle}">
+                                    LinkedIn Post
+                                </span>
+                                <span class="inline-flex items-center gap-1.5">
+                                    ${workModeDot}
+                                    <span>${escapeHtml(metaTextLine)}</span>
+                                </span>
+                                <span class="text-[#8C95A0]">·</span>
+                                <span class="text-[#8C95A0]" title="${escapeHtml(post.posted_at || '')}">${escapeHtml(ageInfo.label)}</span>
+                                ${(post.quick_summary && post.quick_summary.length > 0) ? `
+                                    <span class="text-[#8C95A0]">·</span>
+                                    <span class="inline-flex items-center gap-1 flex-wrap">
+                                        ${post.quick_summary.map(p => `<span class="text-[10px] font-medium px-1.5 py-0.5 rounded-[4px] bg-[#F7F6F3] text-[#1F2328] border border-[#E5E3DE]">${escapeHtml(p)}</span>`).join('')}
+                                    </span>
+                                ` : ''}
+                                ${techChipsHtml ? `<span class="text-[#8C95A0]">·</span><span class="inline-flex items-center gap-1 flex-wrap">${techChipsHtml}</span>` : ''}
+                            </div>
+
+                            ${postText ? `
+                                <div class="mt-2 text-xs text-[#5B6470] whitespace-pre-line border-l-2 border-[#E5E3DE] pl-3 leading-relaxed" id="postTextPreview-${post.id}">${escapeHtml(previewText)}</div>
+                                ${postText.length > 280 ? `
+                                    <button onclick="toggleRecruiterPostExpand(${post.id}, this)" class="mt-1 pl-3 text-[11px] text-[#2F6FEB] hover:underline font-medium cursor-pointer">Show more</button>
+                                ` : ''}
+                            ` : ''}
+                        </div>
+
+                        <div class="flex flex-col items-end flex-shrink-0 text-right">
+                            ${salaryBlock}
+                            <div class="${salaryBlock ? 'mt-2.5' : ''}">
+                                ${actionsHtml}
+                            </div>
+                        </div>
+                    </div>
+                `;
+                listEl.appendChild(card);
+            });
+
+            renderLucide();
         }
 
         // ==========================================
@@ -3323,6 +4138,8 @@
                 const s = await res.json();
                 
                 document.getElementById('setting-auto-scan').checked = (s.auto_scan_enabled === 'true');
+                const autoPostsEl = document.getElementById('setting-auto-scan-posts');
+                if (autoPostsEl) autoPostsEl.checked = (s.auto_scan_recruiter_posts !== 'false');
                 document.getElementById('setting-interval').value = s.scan_interval_minutes || '60';
                 document.getElementById('setting-desktop-notif').checked = (s.desktop_notifications !== 'false');
                 document.getElementById('setting-tg-notif').checked = (s.telegram_notifications === 'true');
@@ -3355,8 +4172,74 @@
                 } else {
                     pill.classList.add('hidden');
                 }
+                checkLinkedInCookieStatus(false);
             } catch (e) {
                 console.error("Failed to load settings", e);
+            }
+        }
+
+        function applyLinkedInCookieUI(st) {
+            if (!st) return;
+            const banner = document.getElementById('liCookieGlobalBanner');
+            const dot = document.getElementById('liCookieExpiredDot');
+            const badge = document.getElementById('liCookieSettingsBadge');
+            const headerPill = document.getElementById('liCookieHeaderPill');
+            const headerDot = document.getElementById('liCookieHeaderDot');
+            const headerText = document.getElementById('liCookieHeaderText');
+
+            if (st.expired) {
+                if (banner) banner.classList.remove('hidden');
+                if (dot) dot.classList.remove('hidden');
+                if (badge) {
+                    badge.className = 'text-[10px] bg-[#FDF2F1] text-[#D9383A] font-semibold px-2 py-0.5 rounded-full border border-[#F3B8B2]';
+                    badge.textContent = 'Wygasło (Expired)';
+                }
+                if (headerPill) headerPill.className = 'inline-flex items-center gap-1 px-2 py-0.2 rounded-full text-[10px] font-semibold border border-[#F3B8B2] bg-[#FDF2F1] text-[#D9383A] hover:opacity-85 transition-colors cursor-pointer';
+                if (headerDot) headerDot.className = 'w-1.5 h-1.5 rounded-full bg-[#D9383A]';
+                if (headerText) headerText.textContent = 'LI: Wygasłe';
+                recruiterPostsCookieWarning = 'Ciasteczko LinkedIn (li_at) wygasło — skanowanie Recruiter Posts oraz zalogowany skan LinkedIn są nieaktywne. Zaktualizuj li_at w Settings.';
+            } else if (st.valid) {
+                if (banner) banner.classList.add('hidden');
+                if (dot) dot.classList.add('hidden');
+                if (badge) {
+                    badge.className = 'text-[10px] bg-[#EDFBF4] text-[#1E9E5A] font-semibold px-2 py-0.5 rounded-full border border-[#C6F6D5]';
+                    badge.textContent = 'Aktywne (Valid)';
+                }
+                if (headerPill) headerPill.className = 'inline-flex items-center gap-1 px-2 py-0.2 rounded-full text-[10px] font-semibold border border-[#C6F6D5] bg-[#EDFBF4] text-[#1E9E5A] hover:opacity-85 transition-colors cursor-pointer';
+                if (headerDot) headerDot.className = 'w-1.5 h-1.5 rounded-full bg-[#1E9E5A]';
+                if (headerText) headerText.textContent = 'LI: Aktywne';
+                recruiterPostsCookieWarning = '';
+            } else {
+                if (banner) banner.classList.add('hidden');
+                if (dot) dot.classList.add('hidden');
+                if (badge) {
+                    badge.className = 'text-[10px] bg-[#F2F1ED] text-[#5B6470] font-medium px-2 py-0.5 rounded-full border border-[#E5E3DE]';
+                    badge.textContent = 'Brak (Not set)';
+                }
+                if (headerPill) headerPill.className = 'inline-flex items-center gap-1 px-2 py-0.2 rounded-full text-[10px] font-semibold border border-[#E5E3DE] bg-[#F7F6F3] text-[#5B6470] hover:opacity-85 transition-colors cursor-pointer';
+                if (headerDot) headerDot.className = 'w-1.5 h-1.5 rounded-full bg-[#8C95A0]';
+                if (headerText) headerText.textContent = 'LI: Brak';
+            }
+            if (currentTab === 'POSTS') {
+                applyFilters();
+            }
+            renderLucide();
+        }
+
+        setInterval(() => checkLinkedInCookieStatus(false), 5 * 60 * 1000);
+
+        async function checkLinkedInCookieStatus(forceRefresh = false) {
+            try {
+                const badge = document.getElementById('liCookieSettingsBadge');
+                if (forceRefresh && badge) {
+                    badge.textContent = 'Sprawdzam...';
+                }
+                const res = await fetch(`/api/settings/linkedin-status?refresh=${forceRefresh ? 'true' : 'false'}`);
+                if (!res.ok) return;
+                const st = await res.json();
+                applyLinkedInCookieUI(st);
+            } catch (e) {
+                console.debug('checkLinkedInCookieStatus error:', e);
             }
         }
 
@@ -3365,6 +4248,19 @@
             document.getElementById('settingsFeedback').classList.add('hidden');
             document.getElementById('settingsModal').classList.remove('hidden');
             renderLucide();
+        }
+
+        function openSettingsForLinkedInCookie() {
+            openSettingsModal();
+            setTimeout(() => {
+                const sec = document.getElementById('settingsLinkedinSection');
+                const inp = document.getElementById('setting-linkedin-cookie');
+                if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                if (inp) {
+                    inp.focus();
+                    inp.select();
+                }
+            }, 80);
         }
 
         function closeSettingsModal() {
@@ -3379,6 +4275,7 @@
 
             const payload = {
                 auto_scan_enabled: document.getElementById('setting-auto-scan').checked ? 'true' : 'false',
+                auto_scan_recruiter_posts: document.getElementById('setting-auto-scan-posts')?.checked ? 'true' : 'false',
                 scan_interval_minutes: document.getElementById('setting-interval').value,
                 desktop_notifications: document.getElementById('setting-desktop-notif').checked ? 'true' : 'false',
                 telegram_notifications: document.getElementById('setting-tg-notif').checked ? 'true' : 'false',
@@ -3400,12 +4297,21 @@
                 });
                 const data = await res.json();
                 
-                feedback.className = "text-xs text-center py-1.5 rounded-[6px] font-medium bg-[#EDFBF4] text-[#1E9E5A] border border-[#C6F6D5] block";
-                feedback.innerText = "Settings saved successfully!";
+                if (data.linkedin_status) {
+                    applyLinkedInCookieUI(data.linkedin_status);
+                }
+
+                if (data.linkedin_status && data.linkedin_status.expired) {
+                    feedback.className = "text-xs text-center py-1.5 rounded-[6px] font-medium bg-[#FDF2F1] text-[#C8453B] border border-[#F8D7DA] block";
+                    feedback.innerText = "Zapisano, ale podane ciasteczko li_at jest wygasłe / nieprawidłowe!";
+                } else {
+                    feedback.className = "text-xs text-center py-1.5 rounded-[6px] font-medium bg-[#EDFBF4] text-[#1E9E5A] border border-[#C6F6D5] block";
+                    feedback.innerText = "Settings saved successfully!";
+                    setTimeout(() => { closeSettingsModal(); }, 600);
+                }
                 
                 await loadSettings();
                 fetchJobs();
-                setTimeout(() => { closeSettingsModal(); }, 600);
             } catch (e) {
                 feedback.className = "text-xs text-center py-1.5 rounded-[6px] font-medium bg-[#FDF2F1] text-[#C8453B] border border-[#F8D7DA] block";
                 feedback.innerText = "Failed to save settings.";
@@ -3471,7 +4377,40 @@
             document.getElementById('insightsLoading').classList.remove('hidden');
             document.getElementById('insightsContent').classList.add('hidden');
             renderLucide();
-            await loadInsights();
+            await Promise.all([loadInsights(), loadPortalsHealth()]);
+        }
+
+        async function loadPortalsHealth() {
+            const grid = document.getElementById('portalHealthGrid');
+            if (!grid) return;
+            try {
+                const res = await fetch('/api/portals/health');
+                if (!res.ok) return;
+                const data = await res.json();
+                const portals = data.portals || [];
+                grid.innerHTML = portals.map(p => {
+                    const dotCls = p.status === 'active'
+                        ? 'bg-[#1E9E5A]'
+                        : (p.status === 'stale' ? 'bg-[#D98A00]' : 'bg-[#D9383A]');
+                    const lastText = p.days_ago === null
+                        ? 'Brak ofert'
+                        : (p.days_ago === 0 ? 'Dzisiaj' : (p.days_ago === 1 ? 'Wczoraj' : `${p.days_ago} dni temu`));
+                    return `
+                        <div class="bg-white border border-[#E5E3DE] rounded-[6px] px-2.5 py-2 flex items-center justify-between gap-2 text-xs">
+                            <div class="flex items-center gap-2 min-w-0">
+                                <span class="w-2 h-2 rounded-full ${dotCls} flex-shrink-0"></span>
+                                <span class="font-medium text-[#1F2328] truncate">${escapeHtml(p.name)}</span>
+                            </div>
+                            <div class="flex items-center gap-2.5 flex-shrink-0 text-[11px] text-[#5B6470]">
+                                <span title="Last 24h / 7 days"><b class="text-[#1F2328]">${p.count_7d}</b>/7d</span>
+                                <span class="text-[#8C95A0] min-w-[66px] text-right">${lastText}</span>
+                            </div>
+                        </div>
+                    `;
+                }).join('');
+            } catch (e) {
+                console.debug('loadPortalsHealth error:', e);
+            }
         }
 
         function closeInsightsModal() {
@@ -3842,6 +4781,16 @@
                         </select>
                     </div>
                     <div class="pt-2 border-t border-[#E5E3DE] flex items-center justify-between text-xs">
+                        <div>
+                            <span class="text-[#1F2328] font-medium block">Include LinkedIn Recruiter Posts</span>
+                            <span class="text-[10px] text-[#8C95A0]">Requires valid li_at cookie</span>
+                        </div>
+                        <label class="relative inline-flex items-center cursor-pointer">
+                            <input type="checkbox" id="setting-auto-scan-posts" class="sr-only peer">
+                            <div class="w-9 h-5 bg-[#D4D2CD] peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-[#D4D2CD] after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[#2F6FEB]"></div>
+                        </label>
+                    </div>
+                    <div class="pt-2 border-t border-[#E5E3DE] flex items-center justify-between text-xs">
                         <span class="text-[#5B6470] font-medium">Last Check:</span>
                         <span id="settingLastScanTime" class="font-medium text-[#1F2328]">--</span>
                     </div>
@@ -3954,13 +4903,16 @@
                 </div>
 
                 <!-- LinkedIn Authentication (Optional) -->
-                <div class="p-3.5 bg-[#F7F6F3] border border-[#E5E3DE] rounded-[8px] space-y-2.5">
-                    <div class="flex items-center justify-between">
+                <div class="p-3.5 bg-[#F7F6F3] border border-[#E5E3DE] rounded-[8px] space-y-2.5" id="settingsLinkedinSection">
+                    <div class="flex items-center justify-between gap-2">
                         <div class="flex items-center gap-2 text-[#1F2328] font-semibold text-xs">
                             <i data-lucide="key-round" class="w-4 h-4 text-[#2F6FEB]"></i>
-                            <span>LinkedIn Session Cookie (Optional)</span>
+                            <span>LinkedIn Session Cookie</span>
                         </div>
-                        <span class="text-[10px] bg-[#EEF4FE] text-[#2F6FEB] font-medium px-2 py-0.2 rounded-full border border-[#D3E2FD]">Recommended</span>
+                        <div class="flex items-center gap-1.5">
+                            <span id="liCookieSettingsBadge" class="text-[10px] bg-[#EEF4FE] text-[#2F6FEB] font-medium px-2 py-0.5 rounded-full border border-[#D3E2FD]">Checking...</span>
+                            <button type="button" onclick="checkLinkedInCookieStatus(true)" class="text-[10px] px-2 py-0.5 rounded-[5px] bg-white border border-[#E5E3DE] hover:bg-[#F2F1ED] text-[#5B6470] font-medium cursor-pointer">Sprawdź</button>
+                        </div>
                     </div>
                     <div class="text-[11px] text-[#5B6470] leading-relaxed">
                         Allows scraper to browse as authenticated user — unlocks full remote badges and prevents guest redirects.
@@ -4153,6 +5105,16 @@
                         </span>
                         <div class="space-y-1 max-h-44 overflow-y-auto pr-1 custom-scrollbar" id="stat-skills-list"></div>
                     </div>
+                </div>
+
+                <div class="bg-[#F7F6F3] p-3 rounded-[8px] border border-[#E5E3DE]">
+                    <div class="flex items-center justify-between mb-2">
+                        <span class="text-xs font-semibold text-[#1F2328] uppercase tracking-wider flex items-center gap-1.5">
+                            <i data-lucide="activity" class="w-3.5 h-3.5 text-[#1E9E5A]"></i> Portal Health (7-Day Activity)
+                        </span>
+                        <span class="text-[10px] text-[#8C95A0]">Green ≤3d • Amber ≤10d • Red &gt;10d</span>
+                    </div>
+                    <div id="portalHealthGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2"></div>
                 </div>
             </div>
 

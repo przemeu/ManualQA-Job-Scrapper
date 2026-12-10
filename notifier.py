@@ -1,3 +1,4 @@
+import html
 import logging
 import requests
 import database
@@ -24,12 +25,13 @@ def send_telegram_notification(token: str, chat_id: str, job: dict) -> tuple[boo
     if not token or not chat_id:
         return False, "Telegram Bot Token and Chat ID must be configured"
     
-    title = job.get('title', 'Unknown Title')
-    company = job.get('company', 'Unknown Company')
-    source = job.get('source', '')
-    city = job.get('city', 'Remote')
-    pay = job.get('pay', 'Not given')
-    url = job.get('url', '')
+    raw_title = job.get('title', 'Unknown Title')
+    title = html.escape(str(raw_title))
+    company = html.escape(str(job.get('company', 'Unknown Company')))
+    source = html.escape(str(job.get('source', '')))
+    city = html.escape(str(job.get('city', 'Remote')))
+    pay = html.escape(str(job.get('pay', 'Not given')))
+    url = html.escape(str(job.get('url', '')), quote=True)
     
     text = (
         f"🎯 <b>New Manual QA Offer!</b>\n\n"
@@ -114,4 +116,84 @@ def notify_new_jobs(new_jobs: list):
         import time
         for job in new_jobs:
             send_telegram_notification(tg_token, tg_chat_id, job)
+            time.sleep(0.25)
+
+
+def notify_linkedin_cookie_expired():
+    """Send a one-shot alert (Desktop / Telegram) when LinkedIn li_at cookie expires."""
+    settings = database.get_all_settings()
+    desktop_enabled = settings.get('desktop_notifications', 'true').lower() == 'true'
+    telegram_enabled = settings.get('telegram_notifications', 'false').lower() == 'true'
+    tg_token = settings.get('telegram_token', '').strip()
+    tg_chat_id = settings.get('telegram_chat_id', '').strip()
+
+    if desktop_enabled:
+        send_desktop_notification(
+            "⚠️ LinkedIn Cookie (li_at) Expired",
+            "Open LinkedIn in Brave (or update li_at in Settings) to resume Recruiter Posts & authenticated scans."
+        )
+
+    if telegram_enabled and tg_token and tg_chat_id:
+        text = (
+            "⚠️ <b>Ciasteczko LinkedIn (<code>li_at</code>) wygasło!</b>\n\n"
+            "Skanowanie Recruiter Posts oraz zalogowany skan LinkedIn są wstrzymane.\n"
+            "Otwórz LinkedIn w Brave (rozszerzenie zsynchronizuje nowe <code>li_at</code>) lub wklej je w Settings."
+        )
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{tg_token}/sendMessage",
+                json={"chat_id": tg_chat_id, "text": text, "parse_mode": "HTML"},
+                timeout=10,
+            )
+        except Exception as e:
+            logger.error(f"Failed to send Telegram cookie expiry alert: {e}")
+
+
+def notify_new_recruiter_posts(posts: list):
+    """Dispatch Desktop / Telegram alerts for newly discovered LinkedIn Recruiter Posts."""
+    if not posts:
+        return
+    settings = database.get_all_settings()
+    desktop_enabled = settings.get('desktop_notifications', 'true').lower() == 'true'
+    telegram_enabled = settings.get('telegram_notifications', 'false').lower() == 'true'
+    tg_token = settings.get('telegram_token', '').strip()
+    tg_chat_id = settings.get('telegram_chat_id', '').strip()
+
+    if desktop_enabled:
+        if len(posts) == 1:
+            p = posts[0]
+            send_desktop_notification(
+                "🔎 New LinkedIn Recruiter Post!",
+                f"{p.get('extracted_role') or 'Manual QA'} — {p.get('author_name') or 'Recruiter'} ({p.get('pay') or 'Not given'})"
+            )
+        else:
+            send_desktop_notification(
+                f"🔎 {len(posts)} New LinkedIn Recruiter Posts!",
+                f"Latest: {posts[0].get('extracted_role') or 'Manual QA'} & {len(posts) - 1} more"
+            )
+
+    if telegram_enabled and tg_token and tg_chat_id:
+        import time
+        for p in posts:
+            role = html.escape(str(p.get('extracted_role') or 'Manual QA'))
+            author = html.escape(str(p.get('author_name') or 'LinkedIn Recruiter'))
+            city = html.escape(str(p.get('city') or 'Remote'))
+            pay = html.escape(str(p.get('pay') or 'Not given'))
+            url = html.escape(str(p.get('url') or ''), quote=True)
+            text = (
+                f"🔎 <b>New LinkedIn Recruiter Post!</b>\n\n"
+                f"💼 <b>{role}</b>\n"
+                f"👤 {author}\n"
+                f"📍 {city}\n"
+                f"💰 {pay}\n\n"
+                f"👉 <a href=\"{url}\">Open Post on LinkedIn</a>"
+            )
+            try:
+                requests.post(
+                    f"https://api.telegram.org/bot{tg_token}/sendMessage",
+                    json={"chat_id": tg_chat_id, "text": text, "parse_mode": "HTML"},
+                    timeout=10,
+                )
+            except Exception as e:
+                logger.error(f"Failed to send Telegram recruiter post alert: {e}")
             time.sleep(0.25)

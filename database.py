@@ -2,7 +2,8 @@ import sqlite3
 import os
 from typing import Optional, Dict, Any, List
 
-DB_PATH = 'jobs.db'
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, 'jobs.db')
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
@@ -100,6 +101,29 @@ def init_db():
     ''')
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_activity_job_id ON job_activity_log(job_id)")
 
+    # Create recruiter_posts table for LinkedIn Recruiter Feed Posts (urn:li:activity:...)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS recruiter_posts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            activity_urn TEXT UNIQUE NOT NULL,
+            url TEXT NOT NULL,
+            author_name TEXT DEFAULT '',
+            author_headline TEXT DEFAULT '',
+            company_inferred TEXT DEFAULT '',
+            post_text TEXT DEFAULT '',
+            extracted_role TEXT DEFAULT '',
+            city TEXT DEFAULT 'Remote',
+            pay TEXT DEFAULT 'Not given',
+            contract_type TEXT DEFAULT 'B2B / UoP',
+            tech_stack TEXT DEFAULT '',
+            external_job_url TEXT DEFAULT '',
+            published_at TEXT DEFAULT '',
+            status TEXT DEFAULT 'NEW',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_recruiter_posts_status ON recruiter_posts(status)")
+
     # Create settings table
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS settings (
@@ -134,7 +158,6 @@ def init_db():
     backfill_clean_pay()
     backfill_contract_types()
     backfill_normalize_dates()
-    clean_database_duplicates()
     backfill_tech_stack_and_timeline()
     auto_ghost_stale_jobs()
 
@@ -416,14 +439,15 @@ def backfill_tech_stack_and_timeline():
 
 def auto_ghost_stale_jobs(ghost_after_days: int = 50) -> int:
     """
-    Automatically moves ACCEPTED/APPLIED jobs that are still in 'Applied' or 'To Apply'
+    Automatically moves ACCEPTED/APPLIED jobs that are still in 'Applied'
     with follow-up / stagnation > ghost_after_days (default 50 days) to stage 'Ghosted'.
+    Excludes 'To Apply' (offers saved to pipeline but not applied to yet).
     """
     from datetime import datetime
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT id, stage, stage_updated_at, created_at, published_at FROM jobs WHERE status IN ('APPLIED', 'ACCEPTED') AND COALESCE(stage, 'Applied') IN ('Applied', 'To Apply', '')"
+        "SELECT id, stage, stage_updated_at, created_at, published_at FROM jobs WHERE status IN ('APPLIED', 'ACCEPTED') AND COALESCE(stage, 'Applied') IN ('Applied', '')"
     )
     rows = cursor.fetchall()
     now_dt = datetime.utcnow()
@@ -457,12 +481,15 @@ def auto_ghost_stale_jobs(ghost_after_days: int = 50) -> int:
     conn.close()
     return ghosted_count
 
-def update_job_pipeline(job_id: int, stage: str = None, notes: str = None, salary_asked: str = None, interview_date: str = None, description_snapshot: str = None, tech_stack: str = None):
+def update_job_pipeline(job_id: int, stage: str = None, notes: str = None, salary_asked: str = None, interview_date: str = None, description_snapshot: str = None, tech_stack: str = None) -> bool:
     from datetime import datetime
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("SELECT stage, notes, salary_asked, interview_date FROM jobs WHERE id = ?", (job_id,))
     current = cursor.fetchone()
+    if not current:
+        conn.close()
+        return False
     old_stage = (current['stage'] if current else '') or 'To Apply'
     old_notes = (current['notes'] if current else '') or ''
     old_date = (current['interview_date'] if current else '') or ''
@@ -511,6 +538,18 @@ def update_job_pipeline(job_id: int, stage: str = None, notes: str = None, salar
         cursor.execute(sql, tuple(params))
         conn.commit()
     conn.close()
+    return True
+
+def delete_job(job_id: int) -> bool:
+    """Permanently delete a job offer and its activity log from the database."""
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM job_activity_log WHERE job_id = ?", (job_id,))
+    cursor.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+    deleted = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return deleted
 
 def find_duplicate_job(title: str, company: str, url: str, conn_or_cursor=None) -> Optional[dict]:
     """
@@ -685,17 +724,38 @@ def clean_database_duplicates(conn=None) -> dict:
                 updated_fields['notes'] = combined_notes
                 winner['notes'] = combined_notes
 
+        # Merge snapshot, salary_asked, interview_date, tech_stack if missing on winner
+        for field in ('description_snapshot', 'salary_asked', 'interview_date', 'tech_stack'):
+            if not (winner.get(field) or '').strip():
+                better_val = next((x[field].strip() for x in c if x['id'] != winner['id'] and (x.get(field) or '').strip()), None)
+                if better_val:
+                    updated_fields[field] = better_val
+                    winner[field] = better_val
+
         # Canonical clean URL
         winner_clean_url = parsers.clean_url(winner.get('url') or '')
         if winner_clean_url and winner_clean_url != winner.get('url'):
             updated_fields['url'] = winner_clean_url
             winner['url'] = winner_clean_url
 
+        # Reassign timeline activity logs from losers to winner and delete losers first
+        # (deleting losers before updating winner avoids UNIQUE(url) collision if a loser had winner_clean_url)
+        placeholders = ','.join(['?'] * len(loser_ids))
+        cursor.execute(
+            f"UPDATE job_activity_log SET job_id = ? WHERE job_id IN ({placeholders})",
+            [winner['id']] + loser_ids
+        )
+        cursor.execute(f"DELETE FROM jobs WHERE id IN ({placeholders})", loser_ids)
+
         if updated_fields:
             set_clause = ", ".join([f"{k} = ?" for k in updated_fields.keys()])
-            cursor.execute(f"UPDATE jobs SET {set_clause} WHERE id = ?", list(updated_fields.values()) + [winner['id']])
-
-        cursor.execute(f"DELETE FROM jobs WHERE id IN ({','.join(['?']*len(loser_ids))})", loser_ids)
+            try:
+                cursor.execute(f"UPDATE jobs SET {set_clause} WHERE id = ?", list(updated_fields.values()) + [winner['id']])
+            except sqlite3.IntegrityError:
+                updated_fields.pop('url', None)
+                if updated_fields:
+                    set_clause = ", ".join([f"{k} = ?" for k in updated_fields.keys()])
+                    cursor.execute(f"UPDATE jobs SET {set_clause} WHERE id = ?", list(updated_fields.values()) + [winner['id']])
         
         cluster_summaries.append({
             "winner_id": winner['id'],
@@ -705,16 +765,25 @@ def clean_database_duplicates(conn=None) -> dict:
             "deleted_ids": loser_ids
         })
 
-    # Ensure all remaining URLs are canonical clean URLs
-    cursor.execute("SELECT id, url FROM jobs")
+    # Ensure all remaining URLs are canonical clean URLs without ever deleting APPLIED/ACCEPTED jobs
+    cursor.execute("SELECT id, url, status FROM jobs")
     for r in cursor.fetchall():
         cu = parsers.clean_url(r['url'])
         if cu and cu != r['url']:
             try:
                 cursor.execute("UPDATE jobs SET url = ? WHERE id = ?", (cu, r['id']))
             except sqlite3.IntegrityError:
-                cursor.execute("DELETE FROM jobs WHERE id = ?", (r['id'],))
-                deleted_ids.append(r['id'])
+                if r['status'] not in ('APPLIED', 'ACCEPTED'):
+                    cursor.execute("SELECT id FROM jobs WHERE url = ?", (cu,))
+                    target = cursor.fetchone()
+                    if target:
+                        cursor.execute("UPDATE job_activity_log SET job_id = ? WHERE job_id = ?", (target['id'], r['id']))
+                    cursor.execute("DELETE FROM job_activity_log WHERE job_id = ?", (r['id'],))
+                    cursor.execute("DELETE FROM jobs WHERE id = ?", (r['id'],))
+                    deleted_ids.append(r['id'])
+
+    # Clean up any orphaned activity log entries
+    cursor.execute("DELETE FROM job_activity_log WHERE job_id NOT IN (SELECT id FROM jobs)")
 
     conn.commit()
     if close_at_end:
@@ -727,6 +796,104 @@ def clean_database_duplicates(conn=None) -> dict:
         "remaining": len(rows) - len(deleted_ids),
         "clusters": cluster_summaries
     }
+
+
+def insert_recruiter_posts(posts: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], int]:
+    """Inserts newly discovered LinkedIn recruiter posts into recruiter_posts table."""
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT activity_urn FROM recruiter_posts")
+    existing_urns = {r['activity_urn'] for r in cursor.fetchall() if r['activity_urn']}
+
+    added = []
+    duplicates = 0
+    for p in posts:
+        urn = (p.get('activity_urn') or '').strip()
+        if not urn:
+            continue
+        if urn in existing_urns:
+            duplicates += 1
+            continue
+        existing_urns.add(urn)
+        try:
+            cursor.execute(
+                """
+                INSERT INTO recruiter_posts (
+                    activity_urn, url, author_name, author_headline, company_inferred,
+                    post_text, extracted_role, city, pay, contract_type,
+                    tech_stack, external_job_url, published_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NEW')
+                """,
+                (
+                    urn,
+                    p.get('url', ''),
+                    p.get('author_name', ''),
+                    p.get('author_headline', ''),
+                    p.get('company_inferred', ''),
+                    p.get('post_text', ''),
+                    p.get('extracted_role', 'Manual QA / Tester'),
+                    p.get('city', 'Remote'),
+                    p.get('pay', 'Not given'),
+                    p.get('contract_type', 'B2B / UoP'),
+                    p.get('tech_stack', ''),
+                    p.get('external_job_url', ''),
+                    p.get('published_at', '')
+                )
+            )
+            p_copy = dict(p)
+            p_copy['id'] = cursor.lastrowid
+            added.append(p_copy)
+        except sqlite3.IntegrityError:
+            duplicates += 1
+
+    conn.commit()
+    conn.close()
+    return added, duplicates
+
+
+def get_recruiter_posts(status: str = 'ALL_ACTIVE') -> List[Dict[str, Any]]:
+    conn = get_db()
+    cursor = conn.cursor()
+    st_upper = (status or 'ALL_ACTIVE').upper()
+    if st_upper == 'ALL':
+        cursor.execute("SELECT * FROM recruiter_posts ORDER BY COALESCE(NULLIF(published_at, ''), created_at) DESC, id DESC")
+    elif st_upper in ('NEW', 'SAVED', 'DISMISSED', 'PROMOTED'):
+        cursor.execute("SELECT * FROM recruiter_posts WHERE status = ? ORDER BY COALESCE(NULLIF(published_at, ''), created_at) DESC, id DESC", (st_upper,))
+    else:
+        cursor.execute("SELECT * FROM recruiter_posts WHERE status NOT IN ('DISMISSED', 'PROMOTED') ORDER BY COALESCE(NULLIF(published_at, ''), created_at) DESC, id DESC")
+    rows = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return rows
+
+
+def get_recruiter_post_by_id(post_id: int) -> Optional[Dict[str, Any]]:
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM recruiter_posts WHERE id = ?", (post_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def update_recruiter_post_status(post_id: int, new_status: str) -> bool:
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE recruiter_posts SET status = ? WHERE id = ?", (new_status.upper(), post_id))
+    ok = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return ok
+
+
+def delete_recruiter_post(post_id: int) -> bool:
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM recruiter_posts WHERE id = ?", (post_id,))
+    ok = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return ok
+
 
 if __name__ == '__main__':
     init_db()

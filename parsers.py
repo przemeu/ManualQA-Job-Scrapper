@@ -1,6 +1,7 @@
 import re
 import json
-from urllib.parse import urlparse, urlunparse
+import html
+from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 from bs4 import BeautifulSoup
 from typing import List, Dict, Optional, Any
 
@@ -14,21 +15,97 @@ POMERANIA_REGEX = re.compile(
 )
 TRICITY_REGEX = POMERANIA_REGEX
 REMOTE_REGEX = re.compile(r'(?i)\b(remote|praca\s*zdalna|100%\s*remote|fully\s*remote|zdalnie)\b')
-CONTRACT_REGEX = re.compile(r'(?i)\b(uop|umow[ae]\s*o\s*prac[eę]|b2b|permanent|contract\s*of\s*employment|employment\s*contract)\b')
+CONTRACT_REGEX = re.compile(
+    r'(?i)\b('
+    r'uop|umow[ae]\s*o\s*prac[eę]|b2b|permanent|contract\s*of\s*employment|employment\s*contract|'
+    r'full[\s_-]*time|part[\s_-]*time|contractor|contract|kontrakt\w*|pe[łl]ny\s*etat|etat|'
+    r'umow\w*\s*zlecen\w*|umow\w*\s*o\s*dzie[łl]o'
+    r')\b'
+)
 SUFFIX_STRIP_REGEX = re.compile(r'(?i)(\s*\(remote\)|\s*\(b2b\)|\s*sp\.\s*z\s*o\.\s*o\.?|\s*inc\.?|\s*llc\.?)')
 
 # Title filters to ensure it's ONLY a manual QA role
-TITLE_REQUIRED_REGEX = re.compile(r'(?i)\b(qa|test|tester|quality\s*assurance)\b')
+TITLE_REQUIRED_REGEX = re.compile(
+    r'(?i)\b('
+    r'qa|qc|uat|fqa|lqa|'
+    r'tester\w*|'
+    r'test(?:y|[óo]w|owania|owanie|ach|uj[ąa]c\w*|ing\w*|s)?|'
+    r'quality\s*(?:assurance|control|engineer\w*|specialist\w*|analyst\w*|tester\w*)|'
+    r'jako[śs]ci\s+(?:oprogramowania|aplikacji|system[óo]w|it)|'
+    r'weryfikator\w*\s+(?:oprogramowania|aplikacji|system[óo]w|it|test\w*)'
+    r')\b'
+)
+AUTOMATION_KEYWORDS_REGEX = re.compile(r'(?i)\b(automat\w*|sdet)\b')
+AUTOMATION_SKILL_REGEX = re.compile(
+    r'(?i)\b('
+    r'automat\w*|sdet|'
+    r'selenium|cypress|playwright|appium|restassured|puppeteer|robot\s*framework|pytest'
+    r')\b'
+)
+
+SLUG_AUTOMATION_TOKENS = {
+    'automation', 'automated', 'automatyczny', 'automatyczna', 'automatycznych',
+    'automatyzujacy', 'automatyzujaca', 'automatyzacji', 'automatyzacja',
+    'sdet', 'selenium', 'cypress', 'playwright', 'appium', 'pytest'
+}
+SLUG_OTHER_REJECT_TOKENS = {
+    'programista', 'devops', 'sysadmin',
+    'penetration', 'pentester', 'pentest', 'wydajnosci', 'wydajnosciowy',
+    'wydajnosc', 'intern', 'internship', 'staz', 'stazysta', 'trener', 'trainer'
+}
+
+def should_reject_url_slug(slug: str) -> Optional[str]:
+    """
+    Fast token-aware URL slug pre-filter.
+    Returns 'AUTOMATION' if the slug explicitly denotes an automation/SDET role,
+    'OTHER' if it denotes another non-Manual-QA role (intern, devops, pentester, etc.),
+    or None if the slug should not be rejected.
+    """
+    if not slug:
+        return None
+    slug_low = slug.lower()
+    tokens = [t for t in re.split(r'[^a-z0-9]+', slug_low) if t]
+    token_set = set(tokens)
+
+    if (
+        (token_set & SLUG_AUTOMATION_TOKENS)
+        or any(t.startswith('automatyz') for t in tokens)
+        or 'engineer-in-test' in slug_low
+    ):
+        return 'AUTOMATION'
+
+    if (
+        (token_set & SLUG_OTHER_REJECT_TOKENS)
+        or any(p in slug_low for p in ('release-manager', 'test-manager', 'qa-manager', 'quality-manager', 'project-manager', 'product-manager'))
+    ):
+        return 'OTHER'
+
+    return None
+
+def is_automation_skill(skill: str) -> bool:
+    """Checks if a skill tag or requirement denotes test automation or an automation framework."""
+    if not skill:
+        return False
+    return bool(AUTOMATION_SKILL_REGEX.search(skill))
 TITLE_REJECT_REGEX = re.compile(
-    r'(?i)\b(automation|automatyzuj\w*|automatyzacj\w*|automatyzacja|'
+    r'(?i)\b(automat\w*|'
     r'sdet|engineer\s+in\s+test|developer|programmer|programista|architect\w*|'
-    r'python|staff|support|manager|lead|director|head|pm|project\s*manager|product\s*manager|release\s*manager|product\s*owner|scrum\s*master|'
-    r'data\s*engineer|data\s*qa|machine\s*learning|'
+    r'python|manager|director|head|pm|project\s*manager|product\s*manager|release\s*manager|product\s*owner|scrum\s*master|'
+    r'qa\s*lead|test\s*lead|team\s*lead\w*|tech\s*lead\w*|'
+    r'it\s*analyst|business\s*analyst|system\s*analyst|analityk\s*biznesow\w*|analityk\s*systemow\w*|analityk\s*it|'
+    r'data\s*engineer|machine\s*learning|'
     r'c#|java|kotlin|golang|rust|c\+\+|embedded|administrator|devops|sysadmin|'
     r'security|penetration|pentest\w*|fullstack|full\s*stack|performance|wydajno[śs]ciow\w*|'
     r'intern|sta[żz]|sta[żz]ysta|praktyk\w*|trener|trainer|szkoleniow\w*|wyk[łl]adowc\w*|'
-    r'koordynator|coordinator)\b'
+    r'language\s+tests?|a/b\s*test\w*|pomp\w*|elektryczn\w*|farmac\w*|spawaln\w*|powierzchni|monta[żz]u|laboratoryjn\w*|budowlan\w*|'
+    r'dostawc[óo]w|sqe|ndt|konstrukcji|stalow\w*|urz[ąa]dze[ńn]|symulator[óo]w)\b'
 )
+
+def is_automation_title(title: str) -> bool:
+    """Checks if a title or text explicitly denotes automation or SDET."""
+    if not title:
+        return False
+    return bool(AUTOMATION_TOOLS_REGEX.search(title) or AUTOMATION_KEYWORDS_REGEX.search(title))
 
 def is_title_valid(title: str) -> bool:
     """Ensures the job title is strictly for Manual QA/Testing, rejecting automation and dev roles."""
@@ -117,7 +194,7 @@ def extract_city(text: str) -> str:
     return ""
 
 def clean_pay(val: str) -> str:
-    if not val or val.strip() in ['Not given', 'brak widełek', 'brak widelek', 'None', '-']:
+    if not val or val.strip().lower() in ['not given', 'not disclosed', 'not dislosed', 'brak widełek', 'brak widelek', 'none', '-', '—']:
         return "Not given"
 
     raw = val.replace('\xa0', ' ').replace('\u202f', ' ').strip()
@@ -138,7 +215,7 @@ def clean_pay(val: str) -> str:
     return clean_single_pay(normalized_raw)
 
 def clean_single_pay(val: str) -> str:
-    if not val or val.strip() in ['Not given', 'brak widełek', 'brak widelek', 'None', '-']:
+    if not val or val.strip().lower() in ['not given', 'not disclosed', 'not dislosed', 'brak widełek', 'brak widelek', 'none', '-', '—']:
         return "Not given"
 
     s = val.replace('\xa0', ' ').replace('\u202f', ' ').strip()
@@ -502,6 +579,12 @@ def extract_published_date(soup: BeautifulSoup, text: str = "") -> str:
 # 1. Portal-Specific Parsing & Filtering
 # ==========================================
 
+def is_location_valid(is_remote: bool, is_hybrid: bool, cities: List[str]) -> bool:
+    """Validate if a job location is Remote or in Pomerania/Tricity."""
+    if is_remote:
+        return True
+    return any(POMERANIA_REGEX.search(c or '') for c in (cities or []))
+
 def parse_jjit(job_data: Dict[str, Any]) -> Optional[Dict[str, str]]:
     title = job_data.get('title', '')
     if not is_title_valid(title):
@@ -650,13 +733,16 @@ def parse_protocol(html_node: BeautifulSoup, url: str) -> Optional[Dict[str, str
 # ==========================================
 
 def clean_url(url: str) -> str:
-    """Normalize URL by stripping tracking parameters, hashes, and trailing slashes."""
+    """Normalize URL by stripping tracking parameters, hashes, and trailing slashes while preserving offer ID query params."""
     if not url:
         return ""
     try:
         p = urlparse(url.strip())
         path = p.path.rstrip('/')
-        return urlunparse((p.scheme.lower(), p.netloc.lower(), path, '', '', ''))
+        keep_keys = {'ref', 'id', 'jobid', 'job_id', 'gh_jid', 'offerid', 'offer_id', 'reqid', 'req_id'}
+        kept_params = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=False) if k.lower() in keep_keys and v]
+        query = urlencode(kept_params) if kept_params else ''
+        return urlunparse((p.scheme.lower(), p.netloc.lower(), path, '', query, ''))
     except Exception:
         return url.strip().rstrip('/')
 
@@ -1057,6 +1143,17 @@ def strip_nice_to_have_and_perks(text: str) -> str:
 
     cleaned = text
 
+    # 0. Normalize raw HTML (e.g. from JSON-LD description) so block tags become newlines
+    # and inline formatting tags do not break section headers
+    if '<' in cleaned and '>' in cleaned:
+        cleaned = re.sub(
+            r'(?i)<\s*(?:br\s*/?|/?(?:p|div|li|ul|ol|h[1-6]|tr|section|article|header|footer|blockquote))\b[^>]*>',
+            '\n',
+            cleaned
+        )
+        cleaned = re.sub(r'<[^>]+>', '', cleaned)
+        cleaned = html.unescape(cleaned)
+
     # 1. Remove Pracuj/Protocol inline optional technologies block before the main description
     # e.g. "Mile widziane Jenkins GitLab Oracle O projekcie"
     cleaned = re.sub(
@@ -1069,26 +1166,29 @@ def strip_nice_to_have_and_perks(text: str) -> str:
     # up to either a later required header (rare) or the end of text
     nice_to_have_Section_re = re.compile(
         r'(?im)(?:^|\n|\s{2,}|\.\s+)'
-        r'(?:mile\s+widziane|nice\s+to\s+have|nice-to-have|dodatkowym\s+atutem(?:\s+będzie|\s+będą)?|'
-        r'dodatkowe\s+atuty|atutem\s+będzie|opcjonalnie|optional\s+requirements|optional\s+skills|'
-        r'optional\s+technologies|bonus\s+points|plusy|plus\s+za)\s*[:\-–]?\s*'
-        r'.*?(?=(?:^|\n)\s*(?:wymagania|nasze\s+wymagania|requirements|must\s+have|technologie\s+i\s+narzędzia|zakres\s+obowiązków)\s*[:\n]|\Z)',
+        r'(?:mile\s+widziane|mile\s+widziana|mile\s+widziany|nice\s+to\s+have|nice-to-have|'
+        r'dodatkowym\s+atutem(?:\s+będzie|\s+będą)?|dodatkowe\s+atuty|atutem\s+będzie|atutem\s+będą|'
+        r'opcjonalnie|optional\s+requirements|optional\s+skills|optional\s+technologies|'
+        r'bonus\s+points|extra\s+points|plusy|plus\s+za|doceniamy|docenimy|fajnie\s+gdybyś|fajnie\s+jeśli)\s*[:\-–]?\s*'
+        r'.*?(?=(?:^|\n)\s*(?:nasze\s+wymagania|wymagania|oczekujemy|nasze\s+oczekiwania|czego\s+oczekujemy|kogo\s+szukamy|czego\s+szukamy|twój\s+profil|our\s+requirements|requirements|must\s+have|must-have|what\s+we\s+look\s+for|what\s+we\s+expect|expectations|your\s+profile|technologie\s+i\s+narzędzia|twój\s+zakres\s+obowiązków|zakres\s+obowiązków|your\s+responsibilities|responsibilities)\b\s*(?:[:\-–]|\n|$)|\Z)',
         re.DOTALL
     )
     cleaned = nice_to_have_Section_re.sub(' ', cleaned)
 
     # 3. Also catch inline "Mile widziane:" or "Nice to have:" in single-line collapsed snapshots
     for marker in [
-        'mile widziane:', 'mile widziane :', 'nice to have:', 'nice-to-have:',
-        'dodatkowym atutem:', 'dodatkowe atuty:', 'optional technologies',
+        'mile widziane:', 'mile widziane :', 'mile widziana:', 'mile widziany:', 'nice to have:', 'nice-to-have:',
+        'dodatkowym atutem:', 'dodatkowe atuty:', 'atutem będzie:', 'opcjonalnie:', 'optional technologies',
         'oferujemy:', 'to oferujemy', 'co oferujemy', 'what we offer', 'we offer:', 'benefity:'
     ]:
         idx = cleaned.lower().find(marker)
         if idx != -1:
-            # Check if a required section header appears AFTER this marker
+            # Check if a required section header appears AFTER this marker (with or without colon)
             tail = cleaned[idx:]
             req_after = re.search(
-                r'(?i)\b(nasze\s+wymagania|wymagania\s*:|technologie\s+i\s+narzędzia\s*:|our\s+requirements|must\s+have\s*:)',
+                r'(?im)(?:\b(?:nasze\s+wymagania|nasze\s+oczekiwania|czego\s+oczekujemy|kogo\s+szukamy|czego\s+szukamy|twój\s+profil|our\s+requirements|what\s+we\s+look\s+for|what\s+we\s+expect|technologie\s+i\s+narzędzia)\b|'
+                r'(?:^|\n)\s*(?:wymagania|oczekujemy|requirements|must\s+have|must-have|obowiązkowe|kwalifikacje|qualifications|expectations|your\s+profile)\b\s*(?:[:\-–]|\s*\n|$)|'
+                r'\b(?:wymagania|oczekujemy|requirements|must\s+have|must-have|obowiązkowe|kwalifikacje|qualifications|expectations|your\s+profile)\s*[:\-–])',
                 tail[len(marker):]
             )
             if req_after:
@@ -1098,6 +1198,82 @@ def strip_nice_to_have_and_perks(text: str) -> str:
                 cleaned = cleaned[:idx]
 
     return cleaned
+
+
+DESCRIPTION_AUTOMATION_REGEX = re.compile(
+    r'(?i)\b('
+    r'selenium|cypress|playwright|appium|restassured|puppeteer|robot\s*framework|pytest|sdet|'
+    r'automatyzacj\w*|automatyzuj\w*|'
+    r'(?:test\w*|qa|skrypt\w*|scenariusz\w*|framework\w*)\s+(?:do\s+)?automat\w*|'
+    r'automat\w*\s+(?:test\w*|qa|skrypt\w*|scenariusz\w*)|'
+    r'(?<!industrial\s)(?<!marketing\s)(?<!building\s)(?<!home\s)(?<!office\s)(?<!process\s)(?<!business\s)(?<!workflow\s)automation'
+    r')\b'
+)
+
+NON_REQ_AUTOMATION_CONTEXT_RE = re.compile(
+    r'(?i)\b(?:'
+    r'(?:rozw[óo]j\w*|ścieżk\w*|możliwoś\w*|chę\w*|okazj\w*|szans\w*)\s+(?:rozwoju\s+)?(?:w\s+kierunku|w\s+stronę|do|w\s+zakresie)\s+(?:test\w*\s+)?automat\w*|'
+    r'(?:współprac\w*|prac\w*|kontakt\w*)\s+z\s+(?:zespołem\s+|inżynierami\s+|testerami\s+)?(?:ds\.\s+|testów\s+|qa\s+)?automat\w*|'
+    r'zarówno\s+tester\w*\s+manual\w*\s+jak\s+i\s+automat\w*|'
+    r'tester\w*\s+manual\w*\s+(?:i|oraz)\s+automat\w*'
+    r')'
+)
+
+REQ_SECTION_HEADER_RE = re.compile(
+    r'(?im)(?:^|\n|\s{2,}|\.\s+)'
+    r'(?:nasze\s+wymagania|wymagania|oczekujemy|nasze\s+oczekiwania|czego\s+oczekujemy|czego\s+od\s+ciebie\s+oczekujemy|'
+    r'kogo\s+szukamy|czego\s+szukamy|tw[óo]j\s+profil|profil\s+kandydata|'
+    r'our\s+requirements|requirements|must\s+have|must-have|required\s+skills|obowi[ąa]zkowe|'
+    r'kwalifikacje|qualifications|what\s+we\s+look\s+for|who\s+we\s+are\s+looking\s+for|'
+    r'what\s+we\s+expect|expectations|your\s+profile|what\s+you\s+need|what\s+you\s+bring)\b'
+    r'\s*(?:[:\-–?]|(?:\s*\n)|$)'
+)
+
+NON_REQ_SECTION_STOP_RE = re.compile(
+    r'(?im)(?:^|\n|\s{2,}|\.\s+)'
+    r'(?:tw[óo]j\s+zakres\s+obowi[ąa]zk[óo]w|zakres\s+obowi[ąa]zk[óo]w|obowi[ąa]zki|zadania|'
+    r'your\s+responsibilities|responsibilities|duties|what\s+you\s+will\s+do|'
+    r'o\s+projekcie|o\s+roli|o\s+nas|o\s+firmie|about\s+the\s+project|about\s+the\s+role|about\s+us|about\s+the\s+company|'
+    r'oferujemy|to\s+oferujemy|co\s+oferujemy|what\s+we\s+offer|we\s+offer|benefity|benefits|'
+    r'mile\s+widziane|nice\s+to\s+have|nice-to-have|dodatkowym\s+atutem|optional)\b'
+    r'\s*(?:[:\-–]|\s*\n|$)'
+)
+
+COMPANY_OR_PERKS_SECTION_RE = re.compile(
+    r'(?ims)(?:^|\n|\s{2,}|\.\s+)'
+    r'(?:o\s+nas|o\s+firmie|kim\s+jesteśmy|about\s+us|about\s+the\s+company|who\s+we\s+are|'
+    r'oferujemy|to\s+oferujemy|co\s+oferujemy|what\s+we\s+offer|we\s+offer|benefity|benefits)\b'
+    r'\s*(?:[:\-–]|\s*\n).*?(?=(?:^|\n)\s*(?:nasze\s+wymagania|wymagania|oczekujemy|nasze\s+oczekiwania|czego\s+oczekujemy|kogo\s+szukamy|czego\s+szukamy|tw[óo]j\s+profil|our\s+requirements|requirements|must\s+have|must-have|tw[óo]j\s+zakres\s+obowi[ąa]zk[óo]w|zakres\s+obowi[ąa]zk[óo]w|obowi[ąa]zki|zadania|your\s+responsibilities|responsibilities)\b|\Z)'
+)
+
+
+def is_automation_in_must_have_description(desc: str) -> bool:
+    """
+    Checks if automation tools or requirements are present in the MUST-HAVE section of a description.
+    Explicitly removes all 'Nice to have' / 'Mile widziane' / 'Dodatkowym atutem' / 'Opcjonalnie' sections first,
+    ensuring that an offer is NEVER rejected if automation is only mentioned as nice-to-have,
+    nor if 'automatycznie' / 'industrial automation' / 'rozwój w kierunku automatyzacji' appears outside requirements.
+    """
+    if not desc:
+        return False
+    clean_desc = strip_nice_to_have_and_perks(desc)
+    clean_desc = NON_REQ_AUTOMATION_CONTEXT_RE.sub(' ', clean_desc)
+    if not DESCRIPTION_AUTOMATION_REGEX.search(clean_desc):
+        return False
+
+    req_matches = list(REQ_SECTION_HEADER_RE.finditer(clean_desc))
+    if req_matches:
+        for m in req_matches:
+            chunk = clean_desc[m.end():m.end() + 1500]
+            stop_m = NON_REQ_SECTION_STOP_RE.search(chunk)
+            if stop_m:
+                chunk = chunk[:stop_m.start()]
+            if DESCRIPTION_AUTOMATION_REGEX.search(chunk):
+                return True
+        return False
+
+    fallback_desc = COMPANY_OR_PERKS_SECTION_RE.sub(' ', clean_desc)
+    return bool(DESCRIPTION_AUTOMATION_REGEX.search(fallback_desc))
 
 
 TECH_STACK_PATTERNS = [
@@ -1279,3 +1455,291 @@ def compute_match_score(job: Dict[str, Any], pos_keywords_str: str = "", neg_key
         "matched_positive": matched_pos[:5],
         "matched_negative": matched_neg[:4]
     }
+
+
+# ==============================================================================
+# LinkedIn Recruiter Feed Posts (urn:li:activity:...) Parsing & Evaluation
+# ==============================================================================
+
+LI_ACTIVITY_ID_RE = re.compile(r'(?:urn:li:(?:activity|ugcPost|share):|(?:activity|ugcPost|share)-)(\d{18,20})')
+
+CANDIDATE_OPENTOWORK_RE = re.compile(
+    r'(?i)(?:'
+    r'#opentowork|#openforwork|'
+    r'\b(?:szukam|poszukuj[ęe]|rozgl[ąa]dam\s+si[ęe]\s+za)\s+(?:nowej\s+|nowego\s+)?(?:pracy|zlecenia|projektu|wyzwania)\b|'
+    r'\b(?:i\s+am|i\'m|im)\s+(?:currently\s+)?looking\s+for\s+a\s+(?:new\s+)?(?:job|role|position|opportunity)\b|'
+    r'\bjestem\s+(?:otwart[ya]\s+na\s+nowe\s+propozycje|dost[ęe]pn[ya]\s+od\s+zaraz)\b'
+    r')'
+)
+
+RECRUITER_HIRING_INTENT_RE = re.compile(
+    r'(?i)\b('
+    r'szukam\w*|poszukuj\w*|rekrutuj\w*|rekrutacj\w*|zatrudni\w*|do[łl][ąa]cz\s+do|'
+    r'wakat\w*|ofert[ayę]\s+pracy|nowy\s+projekt|otwart[ae]\s+rol[ae]|'
+    r'we\s+are\s+hiring|we\'re\s+hiring|hiring|looking\s+for|open\s+role|open\s+position|join\s+our|'
+    r'aplikuj|napisz\s+do\s+mnie|odezwij\s+si[ęe]|wy[śs]lij\s+cv|dm\s+me|send\s+(?:your\s+)?cv|'
+    r'wide[łl]k\w*|stawk\w*|wynagrodzeni\w*|b2b|uop|'
+    r'recruiter|rekruter\w*|talent\s+acquisition|sourcer|headhunter|hr\s+partner|people\s+partner'
+    r')\b'
+)
+
+POST_QA_ROLE_EXTRACT_RE = re.compile(
+    r'(?i)\b('
+    r'(?:senior\s+|mid\s+|regular\s+|junior\s+|lead\s+)?'
+    r'(?:tester\w*\s+manualn\w*|manual\s+qa(?:\s+engineer|\s+tester|\s+specialist)?|'
+    r'manual\s+tester\w*|qa\s+manual(?:\s+tester|\s+engineer)?|'
+    r'tester\w*\s+oprogramowania|software\s+tester\w*|'
+    r'qa\s+engineer\w*|qa\s+tester\w*|qa\s+specialist\w*|qa\s+lead|'
+    r'in[żz]ynier\w*\s+jako[śs]ci|specjalist\w*\s+ds\.?\s*test\w*|'
+    r'quality\s+assurance(?:\s+engineer|\s+specialist|\s+tester)?|'
+    r'uat\s+tester\w*|qc\s+tester\w*)'
+    r')\b'
+)
+
+POST_EXPLICIT_AUTO_ROLE_RE = re.compile(
+    r'(?i)\b('
+    r'tester\w*\s+automat\w*|qa\s+automat\w*|automation\s+qa|automation\s+tester|automation\s+engineer|'
+    r'test\s+automation\s+engineer|sdet|in[żz]ynier\w*\s+test[óo]w\s+automat\w*|'
+    r'automatyk\w*\s+test\w*'
+    r')\b'
+)
+
+
+def extract_linkedin_activity_urn(url_or_text: str) -> Optional[str]:
+    """Extracts canonical 'urn:li:activity:<id>' from a LinkedIn post URL or HTML snippet."""
+    if not url_or_text:
+        return None
+    m = LI_ACTIVITY_ID_RE.search(url_or_text)
+    if m:
+        return f"urn:li:activity:{m.group(1)}"
+    return None
+
+
+def decode_linkedin_activity_timestamp(urn_or_url: str) -> tuple[Optional[str], Optional[float]]:
+    """
+    Decodes the 64-bit Snowflake timestamp embedded in LinkedIn's activity URN (`int(id) >> 22`).
+    Returns (iso_datetime_str, hours_ago) in UTC, or (None, None) if invalid.
+    """
+    from datetime import datetime, timezone
+    if not urn_or_url:
+        return None, None
+    m = re.search(r'(\d{18,20})', str(urn_or_url))
+    if not m:
+        return None, None
+    try:
+        act_id = int(m.group(1))
+        ts_ms = act_id >> 22
+        ts_sec = ts_ms / 1000.0
+        # Sanity bounds: between 2020-01-01 and 2035-01-01
+        if not (1577836800 <= ts_sec <= 2051222400):
+            return None, None
+        dt = datetime.fromtimestamp(ts_sec, tz=timezone.utc)
+        now = datetime.now(timezone.utc)
+        hours_ago = (now - dt).total_seconds() / 3600.0
+        return dt.strftime('%Y-%m-%d %H:%M:%S'), round(hours_ago, 1)
+    except Exception:
+        return None, None
+
+
+def infer_company_from_headline(author_headline: str, post_text: str = "") -> str:
+    """Infers the recruiter's company or agency from their LinkedIn headline or post text."""
+    stop_words = {
+        'it', 'qa', 'hr', 'poland', 'polska', 'polsce', 'remote', 'praca', 'klienta',
+        'warszawa', 'warszawie', 'wrocław', 'wrocławiu', 'kraków', 'krakowie',
+        'gdańsk', 'gdańsku', 'gdynia', 'gdyni', 'poznań', 'poznaniu', 'katowice', 'katowicach',
+        'energetyce', 'projekcie', 'zespole', 'firmie', 'branży', 'biurze', 'tygodniu', 'miesiącu', 'cv'
+    }
+    for src in [author_headline or "", post_text or ""]:
+        if not src:
+            continue
+        for m in re.finditer(r'(?:@|\bat\b|\bw\b|\bdla\b)\s+([A-Z0-9][\w\s.&\-]{1,35})', src):
+            cand = re.split(r'[|•,\n.!?]', m.group(1))[0].strip()
+            if len(cand) >= 2 and cand.lower() not in stop_words and not any(sw == cand.lower().split()[0] for sw in stop_words):
+                return cand
+    return ""
+
+
+def evaluate_linkedin_recruiter_post(
+    post_text: str,
+    author_name: str = "",
+    author_headline: str = "",
+    url: str = "",
+    external_links: List[str] = None
+) -> Dict[str, Any]:
+    """
+    Evaluates whether a LinkedIn feed post is a valid Recruiter post for a Manual QA / Tester role
+    (Remote or Pomerania/Tricity) without required test automation.
+    Returns dict with {'accepted': bool, 'reject_reason': str, ...extracted fields}.
+    """
+    text = (post_text or "").strip()
+    if len(text) < 25:
+        return {"accepted": False, "reject_reason": "Empty or too short"}
+
+    combined_context = f"{author_headline or ''}\n{text}"
+
+    # 1. Reject candidate / #OpenToWork posts
+    if CANDIDATE_OPENTOWORK_RE.search(combined_context):
+        return {"accepted": False, "reject_reason": "Candidate #OpenToWork post"}
+
+    # 2. Require Recruiter / Hiring Intent
+    if not RECRUITER_HIRING_INTENT_RE.search(combined_context):
+        return {"accepted": False, "reject_reason": "No hiring intent"}
+
+    # 3. Require QA / Testing Role & Reject Explicit Automation Role Titles
+    role_match = POST_QA_ROLE_EXTRACT_RE.search(text)
+    has_qa_keywords = bool(role_match or TITLE_REQUIRED_REGEX.search(text))
+    if not has_qa_keywords:
+        return {"accepted": False, "reject_reason": "Not a QA/Tester post"}
+
+    extracted_role = role_match.group(1).strip() if role_match else "Manual QA / Tester"
+    # Normalize Polish genitive/accusative inflections ("Testera Manualnego" -> "Tester Manualny")
+    extracted_role = re.sub(r'(?i)\btestera\s+manualnego\b', 'Tester Manualny', extracted_role)
+    extracted_role = re.sub(r'(?i)\btester[óo]w\s+manualnych\b', 'Tester Manualny', extracted_role)
+    extracted_role = re.sub(r'(?i)\btestera\s+oprogramowania\b', 'Tester Oprogramowania', extracted_role)
+    extracted_role = re.sub(r'(?i)\bin[żz]yniera\s+jako[śs]ci\b', 'Inżynier Jakości', extracted_role)
+    extracted_role = re.sub(r'(?i)\bspecjalisty\s+ds\.?\s*test[óo]w\b', 'Specjalista ds. Testów', extracted_role)
+    # Normalize capitalization cleanly
+    if extracted_role.islower():
+        extracted_role = extracted_role.title().replace('Qa', 'QA').replace('Uat', 'UAT').replace('Qc', 'QC')
+
+    # If the post explicitly states they are looking for a Test Automation Engineer / SDET (and not a separate manual role)
+    has_explicit_manual = bool(re.search(r'(?i)\b(manualn\w*|manual\s+qa|manual\s+tester|testy\s+manualne)\b', text))
+    if POST_EXPLICIT_AUTO_ROLE_RE.search(text) and not has_explicit_manual:
+        return {"accepted": False, "reject_reason": "Automation role"}
+
+    # 4. Must-Have vs. Nice-to-Have Automation Check
+    if is_automation_in_must_have_description(text) and not has_explicit_manual:
+        return {"accepted": False, "reject_reason": "Automation in requirements"}
+    # Even if 'manual' is mentioned, if must-have section explicitly requires Selenium/Playwright/Cypress
+    if is_automation_in_must_have_description(text):
+        # Check if automation tool is outside nice-to-have
+        clean_must = strip_nice_to_have_and_perks(text)
+        if AUTOMATION_TOOLS_REGEX.search(clean_must):
+            return {"accepted": False, "reject_reason": "Automation tool required"}
+
+    # 5. Location Check: Remote OR Tricity/Pomerania (or nationwide recruiter post without non-Pomerania office lock)
+    is_remote = bool(re.search(r'(?i)\b(remote|zdaln\w*|100%\s*zdalnie|praca\s*zdalna|fully\s*remote|ca[łl]a\s*polska|home\s*office)\b', text))
+    m_pom = POMERANIA_REGEX.search(text)
+    is_pomerania = bool(m_pom)
+    has_other_city = bool(NON_POMERANIA_CITIES_REGEX.search(text))
+    is_strict_onsite_or_hybrid = bool(re.search(r'(?i)\b(hybryd\w*|hybrid|stacjonarn\w*|on-?site|z\s+biura\s+w)\b', text))
+
+    if has_other_city and not is_pomerania and not is_remote:
+        return {"accepted": False, "reject_reason": "Non-Pomerania location"}
+    if has_other_city and is_strict_onsite_or_hybrid and not is_pomerania and not is_remote:
+        return {"accepted": False, "reject_reason": "Non-Pomerania hybrid/on-site"}
+
+    if is_pomerania and is_remote:
+        city_display = f"{m_pom.group(0).title()} / Remote"
+    elif is_pomerania:
+        city_display = m_pom.group(0).title()
+    elif is_remote:
+        city_display = "Remote"
+    else:
+        # Recruiter post in Poland that didn't restrict to another city
+        city_display = "Remote / Poland"
+
+    # 6. Salary & Contract Type Extraction
+    pay = "Not given"
+    pay_m = PAY_REGEX.search(text)
+    if pay_m:
+        pay = clean_pay(pay_m.group(0))
+    else:
+        m_rate = re.search(
+            r'(?i)(?:stawka|wide[łl]ki|bud[żz]et|rate|salary)?[:\s]*(?:od|do|up\s*to|max)?\s*'
+            r'(\d{2,5}(?:\s*[-–]\s*\d{2,5})?\s*(?:pln|z[łl]|eur|usd)(?:\s*/\s*(?:h|godz\w*|d|dzie[ńn]|md|mies\w*|mc|m-c))?)',
+            text
+        )
+        if m_rate:
+            pay = clean_pay(m_rate.group(1))
+
+    has_b2b = bool(re.search(r'(?i)\b(b2b|kontrakt|faktur\w*|netto\s*\+\s*vat)\b', text)) or ('/ h' in pay.lower()) or ('/ d' in pay.lower())
+    has_uop = bool(re.search(r'(?i)\b(uop|umow[ae]\s*o\s*prac[eę]|etat)\b', text))
+    if has_b2b and has_uop:
+        contract_type = "B2B / UoP"
+    elif has_b2b:
+        contract_type = "B2B"
+    elif has_uop:
+        contract_type = "UoP"
+    else:
+        contract_type = "B2B / UoP"
+
+    tech_tags = extract_tech_stack(text, max_tags=8)
+    company_inferred = infer_company_from_headline(author_headline, text)
+
+    ext_url = ""
+    if external_links:
+        for l in external_links:
+            if l and not any(x in l.lower() for x in ['linkedin.com/in/', 'linkedin.com/company/', 'linkedin.com/feed/hashtag']):
+                ext_url = l
+                break
+    if not ext_url:
+        m_url = re.search(r'(https?://[^\s)\]>"]+)', text)
+        if m_url:
+            cand_u = m_url.group(1).rstrip('.,;!')
+            if 'linkedin.com/feed/update' not in cand_u:
+                ext_url = cand_u
+
+    return {
+        "accepted": True,
+        "reject_reason": "",
+        "extracted_role": extracted_role,
+        "city": city_display,
+        "pay": pay,
+        "contract_type": contract_type,
+        "tech_stack": ", ".join(tech_tags),
+        "company_inferred": company_inferred,
+        "external_job_url": ext_url
+    }
+
+
+def extract_quick_summary(title: str, text: str = "", city: str = "") -> List[str]:
+    """
+    Extracts up to 3 concise summary pills ('w pigułce') from job/post text:
+    1. Experience level / years (e.g. '3+ yrs', 'Senior', 'Mid')
+    2. English requirement (e.g. 'EN B2', 'EN C1')
+    3. Office / remote cadence (e.g. '1x/mc biuro', '100% Remote')
+    """
+    pills = []
+    combined = f"{title or ''}\n{text or ''}"
+
+    # 1. Years of experience or seniority level
+    m_yrs = re.search(
+        r'(?i)(?:min\.?\s*|at\s+least\s*|minimum\s+)?(\d{1,2})\s*(\+|-\s*\d{1,2})?\s*(?:lat[a]?|years?|yrs?)\s+(?:of\s+)?(?:do[śs]wiadczenia|experience|w\s+testach|in\s+(?:qa|testing))?',
+        combined
+    )
+    if m_yrs:
+        yrs = m_yrs.group(1)
+        plus = '+' if (m_yrs.group(2) and '+' in m_yrs.group(2)) or 'min' in m_yrs.group(0).lower() or 'least' in m_yrs.group(0).lower() else ''
+        pills.append(f"{yrs}{plus} yrs exp")
+    else:
+        m_lvl = re.search(r'(?i)\b(Senior|Lead|Mid|Regular|Junior)\b', title or '')
+        if m_lvl:
+            pills.append(m_lvl.group(1).title())
+
+    # 2. English level
+    m_en = re.search(
+        r'(?i)(?:angielsk\w*|english|j\.?\s*ang\.?)[^\n.]{0,30}?\b(A2|B1|B2|C1|C2)\b|\b(A2|B1|B2|C1|C2)\b[^\n.]{0,20}?(?:angielsk\w*|english)',
+        combined
+    )
+    if m_en:
+        lvl = (m_en.group(1) or m_en.group(2)).upper()
+        pills.append(f"EN {lvl}")
+
+    # 3. Office cadence / remote nuance
+    m_cadence = re.search(
+        r'(?i)(?:(\d+\s*[-–]?\s*\d*)\s*(?:dni|raz[y]?|x)\s*(?:w\s+tygodniu|/\s*tyg\.?|a\s+week|/\s*week|w\s+miesi[ąa]cu|/\s*m-?c|a\s+month)[^\n,.]{0,25}?(?:biur\w*|office)|(?:w\s+biurze|office)[^\n,.]{0,25}?(\d+\s*[-–]?\s*\d*)\s*(?:raz[y]?|dni)[^\n,.]{0,20}?(?:miesi[ąa]c\w*|tygodni\w*|month|week))',
+        combined
+    )
+    if m_cadence:
+        snippet = re.sub(r'\s+', ' ', m_cadence.group(0)).strip()
+        if len(snippet) <= 32:
+            pills.append(snippet)
+        else:
+            pills.append("Hybryda / Biuro okazyjnie")
+    elif re.search(r'(?i)\b(100%\s*remote|100%\s*zdalnie|fully\s*remote|w\s+pe[łl]ni\s+zdalna)\b', combined):
+        pills.append("100% Remote")
+    elif city and 'hybrid' in city.lower():
+        pills.append("Hybrid")
+
+    return pills[:3]

@@ -104,35 +104,48 @@ def scrape_sii(session: Optional[requests.Session] = None) -> List[Dict[str, Any
                     rec_rej_other(source_name, title, "Title Filter")
                 continue
 
-            # Fetch offer details for location & salary
-            city = "Remote"
+            # Fetch offer details for location, must-have requirements & salary
+            city = ""
             pay = "Not given"
             pub_date = datetime.now().strftime('%Y-%m-%d')
             try:
                 det_r = sess.get(clean_u, headers=DEFAULT_HEADERS, timeout=8)
-                if det_r.status_code == 200:
-                    det_soup = BeautifulSoup(det_r.text, 'html.parser')
-                    body_text = det_soup.get_text(separator=' ', strip=True)
-                    
-                    # Extract location label
-                    loc_tag = det_soup.select_one('.-locations, .nsw-a-label.-icon.-invert.-single-card')
-                    loc_text = loc_tag.get_text(separator=' ', strip=True) if loc_tag else ""
-                    is_remote = bool(re.search(r'(?i)\b(zdaln\w*|remote)\b', loc_text + " " + body_text))
+                if det_r.status_code != 200:
+                    rec_rej_other(source_name, title, "Detail Page Error")
+                    continue
+                det_soup = BeautifulSoup(det_r.text, 'html.parser')
+                for nav_el in det_soup.find_all(['header', 'footer', 'nav']):
+                    nav_el.decompose()
+                main_el = det_soup.find('main') or det_soup.find('article') or det_soup
+                body_text = main_el.get_text(separator='\n', strip=True)
 
-                    valid_loc, extracted_city = is_job_location_accepted(loc_text + " " + body_text, is_remote)
-                    if not valid_loc:
-                        rec_rej_other(source_name, title, "Location (Not Tricity/Remote)")
-                        continue
-                    city = extracted_city or "Gdańsk / Remote"
+                # Extract location label (do not mix full page text to avoid footer/sidebar city false positives)
+                loc_tag = det_soup.select_one('.-locations, .nsw-a-label.-icon.-invert.-single-card')
+                loc_text = loc_tag.get_text(separator=' ', strip=True) if loc_tag else title
+                is_remote = bool(re.search(r'(?i)\b(zdaln\w*|remote)\b', loc_text))
 
-                    # Check salary
-                    pay_m = parsers.PAY_REGEX.search(body_text[:2000])
-                    if pay_m:
-                        pay = parsers.clean_pay(pay_m.group(0))
+                valid_loc, extracted_city = is_job_location_accepted(loc_text, is_remote)
+                if not valid_loc:
+                    rec_rej_other(source_name, title, "Location (Not Tricity/Remote)")
+                    continue
+                city = extracted_city or ("Remote" if is_remote else "Gdańsk")
+
+                if body_text and parsers.is_automation_in_must_have_description(body_text):
+                    logger.info(f"  REJECTED ({source_name}) automation in requirements: {title}")
+                    rec_rej_auto(source_name, title)
+                    continue
+
+                # Check salary
+                pay_m = parsers.PAY_REGEX.search(body_text[:2000])
+                if pay_m:
+                    pay = parsers.clean_pay(pay_m.group(0))
             except Exception as e:
                 logger.debug(f"Error fetching Sii detail page {clean_u}: {e}")
+                rec_rej_other(source_name, title, "Detail Page Error")
+                continue
 
             contract_type = database.infer_contract_type(title, clean_u, source_name, pay)
+            stack_tags = ", ".join(parsers.extract_tech_stack(f"{title}\n{body_text}", max_tags=9))
             job_item = {
                 'title': title,
                 'company': company_name,
@@ -141,7 +154,9 @@ def scrape_sii(session: Optional[requests.Session] = None) -> List[Dict[str, Any
                 'city': city,
                 'pay': pay,
                 'published_at': pub_date,
-                'contract_type': contract_type
+                'contract_type': contract_type,
+                'tech_stack': stack_tags,
+                'description_snapshot': body_text[:6000] if body_text else ''
             }
             jobs.append(job_item)
             rec_acc(source_name, title)
@@ -201,7 +216,12 @@ def scrape_astek(session: Optional[requests.Session] = None) -> List[Dict[str, A
 
                 content_html = item.get('content', {}).get('rendered', '')
                 content_soup = BeautifulSoup(content_html, 'html.parser')
-                content_text = content_soup.get_text(separator=' ', strip=True)
+                content_text = content_soup.get_text(separator='\n', strip=True)
+
+                if content_text and parsers.is_automation_in_must_have_description(content_text):
+                    logger.info(f"  REJECTED ({source_name}) automation in requirements: {title}")
+                    rec_rej_auto(source_name, title)
+                    continue
 
                 is_remote = bool(re.search(r'(?i)\b(zdaln\w*|remote)\b', content_text))
                 valid_loc, extracted_city = is_job_location_accepted(content_text, is_remote)
@@ -219,6 +239,7 @@ def scrape_astek(session: Optional[requests.Session] = None) -> List[Dict[str, A
 
                 pub_date = item.get('date', '')[:10] or datetime.now().strftime('%Y-%m-%d')
                 contract_type = database.infer_contract_type(title, clean_u, source_name, pay, content_text[:1000])
+                stack_tags = ", ".join(parsers.extract_tech_stack(f"{title}\n{content_text}", max_tags=9))
 
                 job_item = {
                     'title': title,
@@ -228,7 +249,9 @@ def scrape_astek(session: Optional[requests.Session] = None) -> List[Dict[str, A
                     'city': city,
                     'pay': pay,
                     'published_at': pub_date,
-                    'contract_type': contract_type
+                    'contract_type': contract_type,
+                    'tech_stack': stack_tags,
+                    'description_snapshot': content_text[:6000] if content_text else ''
                 }
                 jobs.append(job_item)
                 rec_acc(source_name, title)
@@ -277,6 +300,11 @@ def scrape_capgemini(session: Optional[requests.Session] = None) -> List[Dict[st
 
             location_raw = it.get('location', '')
             desc_stripped = it.get('description_stripped', '')
+            if desc_stripped and parsers.is_automation_in_must_have_description(desc_stripped):
+                logger.info(f"  REJECTED ({source_name}) automation in requirements: {title}")
+                rec_rej_auto(source_name, title)
+                continue
+
             full_loc_info = f"{location_raw} {desc_stripped[:500]}"
             is_remote = bool(re.search(r'(?i)\b(remote|zdaln\w*)\b', full_loc_info))
 
@@ -287,7 +315,7 @@ def scrape_capgemini(session: Optional[requests.Session] = None) -> List[Dict[st
 
             city = extracted_city or ("Gdańsk / Remote" if is_remote else "Gdańsk")
             raw_url = it.get('apply_job_url') or f"https://www.capgemini.com/pl-pl/kariera/oferty-pracy/?ref={it.get('ref', '')}"
-            clean_u = re.sub(r'\?.*$', '', raw_url)
+            clean_u = parsers.clean_url(raw_url) or raw_url
 
             # Capgemini usually doesn't put exact salary in the public stream payload
             pay = "Not given"
@@ -297,6 +325,7 @@ def scrape_capgemini(session: Optional[requests.Session] = None) -> List[Dict[st
 
             pub_date = (it.get('updated_at') or it.get('indexed_at') or '')[:10] or datetime.now().strftime('%Y-%m-%d')
             contract_type = it.get('contract_type') or database.infer_contract_type(title, clean_u, source_name, pay)
+            stack_tags = ", ".join(parsers.extract_tech_stack(f"{title}\n{desc_stripped}", max_tags=9))
 
             job_item = {
                 'title': title,
@@ -306,7 +335,9 @@ def scrape_capgemini(session: Optional[requests.Session] = None) -> List[Dict[st
                 'city': city,
                 'pay': pay,
                 'published_at': pub_date,
-                'contract_type': contract_type
+                'contract_type': contract_type,
+                'tech_stack': stack_tags,
+                'description_snapshot': desc_stripped[:6000] if desc_stripped else ''
             }
             jobs.append(job_item)
             rec_acc(source_name, title)
@@ -709,6 +740,11 @@ def scrape_consdata(session: Optional[requests.Session] = None) -> List[Dict[str
 
             city_label = it.get('cityLabel', '') or it.get('city', '')
             desc = it.get('description', '') or ''
+            if desc and parsers.is_automation_in_must_have_description(desc):
+                logger.info(f"  REJECTED ({source_name}) automation in requirements: {title}")
+                rec_rej_auto(source_name, title)
+                continue
+
             full_loc_info = f"{city_label} {desc[:500]}"
             is_remote = bool(re.search(r'(?i)\b(remote|zdaln\w*)\b', full_loc_info))
 
@@ -745,6 +781,8 @@ def scrape_consdata(session: Optional[requests.Session] = None) -> List[Dict[str
 
             pub_date = (it.get('publishedAt') or '')[:10] or datetime.now().strftime('%Y-%m-%d')
             contract_type = database.infer_contract_type(title, clean_u, source_name, pay)
+            clean_desc = BeautifulSoup(desc, 'html.parser').get_text(separator='\n', strip=True) if desc else ''
+            stack_tags = ", ".join(parsers.extract_tech_stack(f"{title}\n{clean_desc}", max_tags=9))
 
             job_item = {
                 'title': title,
@@ -754,7 +792,9 @@ def scrape_consdata(session: Optional[requests.Session] = None) -> List[Dict[str
                 'city': city,
                 'pay': pay,
                 'published_at': pub_date,
-                'contract_type': contract_type
+                'contract_type': contract_type,
+                'tech_stack': stack_tags,
+                'description_snapshot': clean_desc[:6000] if clean_desc else ''
             }
             jobs.append(job_item)
             rec_acc(source_name, title)
@@ -832,6 +872,12 @@ def scrape_connectis(session: Optional[requests.Session] = None) -> List[Dict[st
                     rec_rej_other(source_name, title, "Title Filter")
                 continue
 
+            leading_tech = (jo.get('leadingTechnologyName') or '').strip()
+            if leading_tech and (parsers.is_automation_skill(leading_tech) or parsers.TITLE_REJECT_REGEX.search(leading_tech)):
+                logger.info(f"  REJECTED ({source_name}) leading tech ({leading_tech}): {title}")
+                rec_rej_auto(source_name, title)
+                continue
+
             work_mode = jo.get('workMode', '') or ''
             loc_pref = jo.get('locationPreference', '') or ''
             full_loc_info = f"{work_mode} {loc_pref}"
@@ -856,6 +902,8 @@ def scrape_connectis(session: Optional[requests.Session] = None) -> List[Dict[st
 
             pub_date = datetime.now().strftime('%Y-%m-%d')
             contract_type = "B2B"
+            portal_skills = [leading_tech] if leading_tech else []
+            stack_tags = ", ".join(parsers.extract_tech_stack(title, max_tags=9, portal_skills=portal_skills))
 
             job_item = {
                 'title': title,
@@ -865,7 +913,8 @@ def scrape_connectis(session: Optional[requests.Session] = None) -> List[Dict[st
                 'city': city,
                 'pay': pay,
                 'published_at': pub_date,
-                'contract_type': contract_type
+                'contract_type': contract_type,
+                'tech_stack': stack_tags
             }
             jobs.append(job_item)
             rec_acc(source_name, title)
@@ -1203,6 +1252,530 @@ def scrape_sentione(session: Optional[requests.Session] = None) -> List[Dict[str
 
 
 # ==============================================================================
+# 14. ATS Direct Discovery Scanner (SmartRecruiters, Greenhouse, Recruitee APIs)
+# ==============================================================================
+def _is_ats_remote_poland_eligible(loc_str: str) -> bool:
+    """Returns True if an ATS remote location string is eligible for Poland/EMEA/Worldwide."""
+    if not loc_str:
+        return False
+    low = loc_str.lower()
+    # Reject explicit non-European regional restrictions
+    if re.search(r'\b(us only|usa only|united states only|americas only|apac only|india only|canada only|latam only|brazil only|north america)\b', low):
+        if not re.search(r'\b(poland|polska|emea|europe|eu|global|worldwide|anywhere)\b', low):
+            return False
+    if re.search(r'\b(poland|polska|emea|europe|eu|worldwide|anywhere|global|all locations|homebased)\b', low):
+        return True
+    if re.search(r'\b(remote|zdaln\w*)\b', low) and not re.search(r'\b(us|usa|united states|canada|india|australia|japan|uk only|germany only)\b', low):
+        return True
+    return False
+
+
+def scrape_ats_boards(session: requests.Session) -> List[Dict[str, Any]]:
+    """
+    Queries public JSON APIs of major ATS platforms (SmartRecruiters, Greenhouse, Recruitee)
+    for companies hiring in Poland / Tricity / Remote EMEA before offers hit paid aggregators.
+    """
+    rec_scanned, rec_rej_auto, rec_rej_other, rec_acc, upd_prog = get_scraper_helpers()
+    upd_prog("Direct (ATS Boards)", "", "Scanning SmartRecruiters, Greenhouse & Recruitee APIs...")
+    jobs = []
+
+    # 1. SmartRecruiters Public API
+    sr_companies = [
+        ("CDPROJEKTRED", "CD PROJEKT RED"),
+        ("Allegro", "Allegro"),
+        ("BoschGroup", "Bosch"),
+        ("Ubisoft2", "Ubisoft"),
+        ("NielsenIQ", "NielsenIQ"),
+    ]
+    for sr_id, company_label in sr_companies:
+        source_name = f"Direct: {company_label}"
+        try:
+            api_url = f"https://api.smartrecruiters.com/v1/companies/{sr_id}/postings?limit=100"
+            r = session.get(api_url, headers=DEFAULT_HEADERS, timeout=12)
+            if r.status_code != 200:
+                continue
+            postings = (r.json() or {}).get("content") or []
+            for p in postings:
+                title = (p.get("name") or "").strip()
+                if not title:
+                    continue
+                if not re.search(r'(?i)(qa|quality|test|tester)', title):
+                    continue
+                rec_scanned(source_name, title)
+                if not parsers.is_title_valid(title):
+                    if parsers.TITLE_REJECT_REGEX.search(title):
+                        rec_rej_auto(source_name, title)
+                    else:
+                        rec_rej_other(source_name, title, "Title Filter")
+                    continue
+
+                loc_obj = p.get("location") or {}
+                city_raw = (loc_obj.get("city") or "").strip()
+                country_raw = (loc_obj.get("country") or "").strip().lower()
+                is_remote = bool(loc_obj.get("remote")) or bool(re.search(r'(?i)\b(remote|zdaln\w*)\b', f"{title} {city_raw}"))
+                loc_combined = f"{city_raw} {country_raw} {'Remote' if is_remote else ''}".strip()
+
+                # Must be in Poland or Tricity or Remote PL/EMEA
+                if country_raw and country_raw not in ('pl', 'poland', 'polska') and not _is_ats_remote_poland_eligible(loc_combined):
+                    rec_rej_other(source_name, title, f"Location ({city_raw}, {country_raw})")
+                    continue
+
+                valid_loc, extracted_city = is_job_location_accepted(loc_combined, is_remote)
+                if not valid_loc:
+                    rec_rej_other(source_name, title, f"Location ({loc_combined})")
+                    continue
+
+                # Fetch posting detail to verify Must-Have vs Nice-to-Have automation
+                post_id = p.get("id")
+                detail_url = f"https://api.smartrecruiters.com/v1/companies/{sr_id}/postings/{post_id}" if post_id else ""
+                public_url = f"https://jobs.smartrecruiters.com/{sr_id}/{post_id}" if post_id else f"https://jobs.smartrecruiters.com/{sr_id}"
+                desc_text = ""
+                if detail_url:
+                    try:
+                        dr = session.get(detail_url, headers=DEFAULT_HEADERS, timeout=10)
+                        if dr.status_code == 200:
+                            dj = dr.json() or {}
+                            public_url = dj.get("postingUrl") or public_url
+                            sections = ((dj.get("jobAd") or {}).get("sections") or {})
+                            sec_parts = []
+                            for sec_key in ("jobDescription", "qualifications", "additionalInformation"):
+                                sec = sections.get(sec_key) or {}
+                                sec_parts.append(f"{sec.get('title') or ''}\n{sec.get('text') or ''}")
+                            raw_html = "\n".join(sec_parts)
+                            desc_text = BeautifulSoup(raw_html, "html.parser").get_text(separator="\n", strip=True)
+                    except Exception:
+                        pass
+
+                if desc_text and parsers.is_automation_in_must_have_description(desc_text):
+                    rec_rej_auto(source_name, title)
+                    continue
+
+                pay = "Not given"
+                if desc_text:
+                    pm = parsers.PAY_REGEX.search(desc_text)
+                    if pm:
+                        pay = parsers.clean_pay(pm.group(0))
+
+                pub_date = (p.get("releasedDate") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
+                clean_u = parsers.clean_url(public_url) or public_url
+                city_final = extracted_city or ("Remote" if is_remote else "Gdańsk")
+                contract_type = database.infer_contract_type(title, clean_u, source_name, pay)
+
+                jobs.append({
+                    'title': title,
+                    'company': company_label,
+                    'url': clean_u,
+                    'source': source_name,
+                    'city': city_final,
+                    'pay': pay,
+                    'published_at': pub_date,
+                    'contract_type': contract_type
+                })
+                rec_acc(source_name, title)
+                logger.info(f"  ACCEPTED ({source_name}): {title} | {city_final} | {pay}")
+        except Exception as e:
+            logger.error(f"Error scraping SmartRecruiters [{company_label}]: {e}")
+
+    # 2. Greenhouse Public Boards API
+    gh_companies = [
+        ("gitlab", "GitLab"),
+        ("canonical", "Canonical"),
+        ("elastic", "Elastic"),
+        ("sumologic", "Sumo Logic"),
+        ("cloudflare", "Cloudflare"),
+        ("mattermost", "Mattermost"),
+        ("wikimedia", "Wikimedia Foundation"),
+        ("grafanalabs", "Grafana Labs"),
+        ("datadog", "Datadog"),
+        ("brave", "Brave"),
+        ("cockroachlabs", "Cockroach Labs"),
+        ("mongodb", "MongoDB"),
+        ("dropbox", "Dropbox"),
+        ("vercel", "Vercel"),
+    ]
+    for gh_id, company_label in gh_companies:
+        source_name = f"Direct: {company_label}"
+        try:
+            api_url = f"https://boards-api.greenhouse.io/v1/boards/{gh_id}/jobs?content=true"
+            r = session.get(api_url, headers=DEFAULT_HEADERS, timeout=12)
+            if r.status_code != 200:
+                continue
+            gh_jobs = (r.json() or {}).get("jobs") or []
+            for gj in gh_jobs:
+                title = (gj.get("title") or "").strip()
+                if not title or not re.search(r'(?i)(qa|quality|test|tester)', title):
+                    continue
+                rec_scanned(source_name, title)
+                if not parsers.is_title_valid(title):
+                    if parsers.is_automation_title(title):
+                        rec_rej_auto(source_name, title)
+                    else:
+                        rec_rej_other(source_name, title, "Title Filter")
+                    continue
+
+                loc_str = ((gj.get("location") or {}).get("name") or "").strip()
+                is_remote = bool(re.search(r'(?i)\b(remote|zdaln\w*|home\s*based|anywhere|emea)\b', f"{title} {loc_str}"))
+                if is_remote and not _is_ats_remote_poland_eligible(loc_str):
+                    rec_rej_other(source_name, title, f"Location ({loc_str})")
+                    continue
+                valid_loc, extracted_city = is_job_location_accepted(loc_str, is_remote)
+                if not valid_loc:
+                    rec_rej_other(source_name, title, f"Location ({loc_str})")
+                    continue
+
+                raw_content = gj.get("content") or ""
+                desc_text = ""
+                if raw_content:
+                    import html as html_lib
+                    unescaped = html_lib.unescape(raw_content)
+                    desc_text = BeautifulSoup(unescaped, "html.parser").get_text(separator="\n", strip=True)
+
+                if desc_text and parsers.is_automation_in_must_have_description(desc_text):
+                    rec_rej_auto(source_name, title)
+                    continue
+
+                pay = "Not given"
+                if desc_text:
+                    pm = parsers.PAY_REGEX.search(desc_text)
+                    if pm:
+                        pay = parsers.clean_pay(pm.group(0))
+
+                pub_date = (gj.get("updated_at") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
+                public_url = gj.get("absolute_url") or f"https://boards.greenhouse.io/{gh_id}"
+                clean_u = parsers.clean_url(public_url) or public_url
+                city_final = extracted_city or ("Remote" if is_remote else "Gdańsk")
+                contract_type = database.infer_contract_type(title, clean_u, source_name, pay)
+
+                jobs.append({
+                    'title': title,
+                    'company': company_label,
+                    'url': clean_u,
+                    'source': source_name,
+                    'city': city_final,
+                    'pay': pay,
+                    'published_at': pub_date,
+                    'contract_type': contract_type
+                })
+                rec_acc(source_name, title)
+                logger.info(f"  ACCEPTED ({source_name}): {title} | {city_final} | {pay}")
+        except Exception as e:
+            logger.error(f"Error scraping Greenhouse [{company_label}]: {e}")
+
+    # 3. Recruitee Public API
+    recruitee_companies = [
+        ("pragmaticcoders", "Pragmatic Coders"),
+    ]
+    for rc_id, company_label in recruitee_companies:
+        source_name = f"Direct: {company_label}"
+        try:
+            api_url = f"https://{rc_id}.recruitee.com/api/offers"
+            r = session.get(api_url, headers=DEFAULT_HEADERS, timeout=12)
+            if r.status_code != 200:
+                continue
+            rc_offers = (r.json() or {}).get("offers") or []
+            for ro in rc_offers:
+                title = (ro.get("title") or "").strip()
+                if not title or not re.search(r'(?i)(qa|quality|test|tester)', title):
+                    continue
+                rec_scanned(source_name, title)
+                if not parsers.is_title_valid(title):
+                    if parsers.is_automation_title(title):
+                        rec_rej_auto(source_name, title)
+                    else:
+                        rec_rej_other(source_name, title, "Title Filter")
+                    continue
+
+                loc_str = f"{ro.get('city') or ''} {ro.get('country_code') or ''} {ro.get('location') or ''}".strip()
+                is_remote = bool(ro.get("remote")) or bool(re.search(r'(?i)\b(remote|zdaln\w*)\b', f"{title} {loc_str}"))
+                valid_loc, extracted_city = is_job_location_accepted(loc_str, is_remote)
+                if not valid_loc:
+                    rec_rej_other(source_name, title, f"Location ({loc_str})")
+                    continue
+
+                raw_html = f"{ro.get('description') or ''}\nWymagania:\n{ro.get('requirements') or ''}"
+                desc_text = BeautifulSoup(raw_html, "html.parser").get_text(separator="\n", strip=True)
+                if desc_text and parsers.is_automation_in_must_have_description(desc_text):
+                    rec_rej_auto(source_name, title)
+                    continue
+
+                pay = "Not given"
+                pm = parsers.PAY_REGEX.search(desc_text)
+                if pm:
+                    pay = parsers.clean_pay(pm.group(0))
+
+                pub_date = (ro.get("published_at") or ro.get("created_at") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
+                public_url = ro.get("careers_url") or f"https://{rc_id}.recruitee.com/"
+                clean_u = parsers.clean_url(public_url) or public_url
+                city_final = extracted_city or ("Remote" if is_remote else "Gdańsk")
+                contract_type = database.infer_contract_type(title, clean_u, source_name, pay)
+
+                jobs.append({
+                    'title': title,
+                    'company': company_label,
+                    'url': clean_u,
+                    'source': source_name,
+                    'city': city_final,
+                    'pay': pay,
+                    'published_at': pub_date,
+                    'contract_type': contract_type
+                })
+                rec_acc(source_name, title)
+                logger.info(f"  ACCEPTED ({source_name}): {title} | {city_final} | {pay}")
+        except Exception as e:
+            logger.error(f"Error scraping Recruitee [{company_label}]: {e}")
+
+    # 4. Workable Public Widget API (Polish software houses)
+    workable_companies = [
+        ("netguru", "Netguru"),
+        ("monterail", "Monterail"),
+    ]
+    for wk_id, company_label in workable_companies:
+        source_name = f"Direct: {company_label}"
+        try:
+            api_url = f"https://apply.workable.com/api/v1/widget/accounts/{wk_id}?details=true"
+            r = session.get(api_url, headers=DEFAULT_HEADERS, timeout=12)
+            if r.status_code != 200:
+                continue
+            wk_jobs = (r.json() or {}).get("jobs") or []
+            for wj in wk_jobs:
+                title = (wj.get("title") or "").strip()
+                if not title or not re.search(r'(?i)(qa|quality|test|tester)', title):
+                    continue
+                rec_scanned(source_name, title)
+                if not parsers.is_title_valid(title):
+                    if parsers.is_automation_title(title):
+                        rec_rej_auto(source_name, title)
+                    else:
+                        rec_rej_other(source_name, title, "Title Filter")
+                    continue
+
+                is_remote = bool(wj.get("telecommuting")) or bool(re.search(r'(?i)\b(remote|zdaln\w*)\b', title))
+                loc_str = f"{wj.get('city') or ''} {wj.get('country') or ''} {'Remote' if is_remote else ''}".strip()
+                valid_loc, extracted_city = is_job_location_accepted(loc_str, is_remote)
+                if not valid_loc:
+                    rec_rej_other(source_name, title, f"Location ({loc_str})")
+                    continue
+
+                raw_desc = wj.get("description") or ""
+                desc_text = BeautifulSoup(raw_desc, "html.parser").get_text(separator="\n", strip=True) if raw_desc else ""
+                if desc_text and parsers.is_automation_in_must_have_description(desc_text):
+                    rec_rej_auto(source_name, title)
+                    continue
+
+                pay = "Not given"
+                if desc_text:
+                    pm = parsers.PAY_REGEX.search(desc_text)
+                    if pm:
+                        pay = parsers.clean_pay(pm.group(0))
+
+                pub_date = (wj.get("published_on") or wj.get("created_at") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
+                public_url = wj.get("url") or wj.get("shortlink") or f"https://apply.workable.com/{wk_id}/"
+                clean_u = parsers.clean_url(public_url) or public_url
+                city_final = extracted_city or ("Remote" if is_remote else "Gdańsk")
+                contract_type = database.infer_contract_type(title, clean_u, source_name, pay)
+
+                jobs.append({
+                    'title': title,
+                    'company': company_label,
+                    'url': clean_u,
+                    'source': source_name,
+                    'city': city_final,
+                    'pay': pay,
+                    'published_at': pub_date,
+                    'contract_type': contract_type
+                })
+                rec_acc(source_name, title)
+                logger.info(f"  ACCEPTED ({source_name}): {title} | {city_final} | {pay}")
+        except Exception as e:
+            logger.error(f"Error scraping Workable [{company_label}]: {e}")
+
+    return jobs
+
+
+# ==============================================================================
+# 15. Traffit Public API Scraper (B2B Network, Soflab, TTMS, Neontri, Apreel, STX Next, Altkom)
+# ==============================================================================
+def _scrape_traffit_board(session: Optional[requests.Session], subdomain: str, company_name: str, source_label: Optional[str] = None) -> List[Dict[str, Any]]:
+    """
+    Generic, high-precision scraper for Polish IT body-leasing & QA consulting firms
+    hosted on Traffit (`https://{subdomain}.traffit.com/public/job_posts/published`).
+    """
+    rec_scanned, rec_rej_auto, rec_rej_other, rec_acc, upd_prog = get_scraper_helpers()
+    source_name = source_label or f"Direct: {company_name}"
+    sess = session or requests.Session()
+    upd_prog(source_name, "", f"Scanning {company_name} (Traffit API)...")
+    jobs = []
+
+    try:
+        api_url = f"https://{subdomain}.traffit.com/public/job_posts/published"
+        traffit_headers = {
+            **DEFAULT_HEADERS,
+            "X-Requested-With": "XMLHttpRequest",
+            "X-Request-Page-Size": "100",
+            "X-Request-Current-Page": "1",
+        }
+        r = sess.get(api_url, headers=traffit_headers, timeout=12)
+        if r.status_code != 200 or not r.text.strip().startswith("["):
+            return jobs
+
+        postings = r.json() or []
+        seen_urls = set()
+
+        for post in postings:
+            adv = post.get("advert") or {}
+            raw_title = (adv.get("name") or "").strip()
+            if not raw_title:
+                continue
+
+            # Strip trailing parenthetical work mode or ref numbers from title e.g. "(praca hybrydowa)", "(42930)"
+            title = re.sub(r'\s*\((?:praca\s+\w+|hybryd\w*|stacjonarn\w*|zdaln\w*|remote|hybrid|on-?site|\d{4,})\)\s*$', '', raw_title, flags=re.I).strip() or raw_title
+
+            rec_scanned(source_name, title)
+            if not parsers.is_title_valid(title):
+                if parsers.is_automation_title(title):
+                    rec_rej_auto(source_name, title)
+                else:
+                    rec_rej_other(source_name, title, "Title Filter")
+                continue
+
+            raw_url = (post.get("url") or "").strip()
+            if not raw_url:
+                continue
+            clean_u = parsers.clean_url(raw_url) or raw_url
+            if clean_u in seen_urls:
+                continue
+            seen_urls.add(clean_u)
+
+            # Parse Traffit advert.values and post.options (geolocation, _lokalizacja, additional_information, description, requirements, etc.)
+            values = adv.get("values") or []
+            options = post.get("options") or {}
+            loc_parts = [raw_title]
+            html_sections = []
+
+            if isinstance(options, dict):
+                for opt_k, opt_v in options.items():
+                    if not opt_v or opt_k.endswith(".translation"):
+                        continue
+                    k_low = opt_k.lower()
+                    if "lokalizacja" in k_low or "location" in k_low or "city" in k_low:
+                        if isinstance(opt_v, str) and opt_v.strip().startswith("{"):
+                            try:
+                                geo_opt = json.loads(opt_v)
+                                for gk in ("locality", "region1", "region2", "country"):
+                                    if geo_opt.get(gk):
+                                        loc_parts.append(str(geo_opt[gk]))
+                            except Exception:
+                                loc_parts.append(str(opt_v))
+                        else:
+                            loc_parts.append(str(opt_v))
+                    elif k_low == "remote" and str(opt_v).strip() in ("1", "true", "True", "tak", "yes"):
+                        loc_parts.append("Remote")
+                    elif k_low == "additional_information":
+                        add_info = str(opt_v)
+                        html_sections.append(add_info)
+                        # Extract location lines from additional_information if present
+                        for line in add_info.splitlines():
+                            if re.search(r'(?i)(lokalizacja|tryb\s*pracy|location|preffered\s*location)', line):
+                                loc_parts.append(line)
+
+            for v in values:
+                fid = (v.get("field_id") or "").lower()
+                val_str = str(v.get("value") or "")
+                if not val_str or val_str == "None":
+                    continue
+                if fid == "geolocation":
+                    try:
+                        geo = json.loads(val_str)
+                        for gk in ("locality", "region1", "region2", "country"):
+                            if geo.get(gk):
+                                loc_parts.append(str(geo[gk]))
+                    except Exception:
+                        loc_parts.append(val_str)
+                elif fid in ("description", "requirements", "responsibilities", "benefits"):
+                    html_sections.append(f"{fid.upper()}:\n{val_str}")
+                else:
+                    html_sections.append(val_str)
+
+            full_html = "\n".join(html_sections)
+            desc_text = BeautifulSoup(full_html, "html.parser").get_text(separator="\n", strip=True) if full_html else ""
+            combined_loc_probe = " ".join(loc_parts) + "\n" + desc_text[:1500]
+
+            # Detect remote / hybrid / on-site
+            has_explicit_onsite_only = bool(re.search(r'(?i)\b(praca\s+stacjonarna|100%\s*on-?site|tylko\s+stacjonarnie)\b', raw_title))
+            is_remote = (not has_explicit_onsite_only) and bool(re.search(r'(?i)\b(remote|zdaln\w*|100%\s*remote|praca\s+zdalna|home\s*office)\b', combined_loc_probe))
+            loc_for_check = " ".join(loc_parts) + (" Remote" if is_remote else "")
+
+            valid_loc, extracted_city = is_job_location_accepted(loc_for_check, is_remote)
+            if not valid_loc:
+                rec_rej_other(source_name, title, f"Location ({' '.join(loc_parts)[:80]})")
+                continue
+
+            if desc_text and parsers.is_automation_in_must_have_description(desc_text):
+                logger.info(f"  REJECTED ({source_name}) automation in Must-Have: {title}")
+                rec_rej_auto(source_name, title)
+                continue
+
+            pay = "Not given"
+            if desc_text:
+                pm = parsers.PAY_REGEX.search(desc_text)
+                if pm:
+                    pay = parsers.clean_pay(pm.group(0))
+                else:
+                    m_stawka = re.search(r'(?i)\bstawka\s*:\s*(\d+(?:\s*[-–]\s*\d+)?)\s*(?:z[łl]|pln)\b', desc_text)
+                    if m_stawka:
+                        pay = parsers.clean_pay(f"{m_stawka.group(1)} PLN / h")
+
+            pub_date = (post.get("valid_start") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
+            city_final = extracted_city or ("Remote" if is_remote else "Gdańsk")
+            contract_type = database.infer_contract_type(title, clean_u, source_name, f"{pay} {desc_text[:800]}")
+            stack_tags = ", ".join(parsers.extract_tech_stack(f"{title}\n{desc_text}", max_tags=9))
+
+            jobs.append({
+                'title': title,
+                'company': company_name,
+                'url': clean_u,
+                'source': source_name,
+                'city': city_final,
+                'pay': pay,
+                'published_at': pub_date,
+                'contract_type': contract_type,
+                'tech_stack': stack_tags,
+                'description_snapshot': desc_text[:6000] if desc_text else ''
+            })
+            rec_acc(source_name, title)
+            logger.info(f"  ACCEPTED ({source_name}): {title} | {city_final} | {pay}")
+
+    except Exception as e:
+        logger.error(f"Error scraping Traffit [{company_name}]: {e}")
+
+    return jobs
+
+
+def scrape_b2bnetwork(session: Optional[requests.Session] = None) -> List[Dict[str, Any]]:
+    return _scrape_traffit_board(session, "b2bnetwork", "B2B Network")
+
+
+def scrape_soflab(session: Optional[requests.Session] = None) -> List[Dict[str, Any]]:
+    return _scrape_traffit_board(session, "soflab", "Soflab")
+
+
+def scrape_ttms(session: Optional[requests.Session] = None) -> List[Dict[str, Any]]:
+    return _scrape_traffit_board(session, "ttms", "Transition Technologies MS", source_label="Direct: TTMS")
+
+
+def scrape_neontri(session: Optional[requests.Session] = None) -> List[Dict[str, Any]]:
+    return _scrape_traffit_board(session, "neontri", "Neontri")
+
+
+def scrape_apreel(session: Optional[requests.Session] = None) -> List[Dict[str, Any]]:
+    return _scrape_traffit_board(session, "apreel", "Apreel")
+
+
+def scrape_stxnext(session: Optional[requests.Session] = None) -> List[Dict[str, Any]]:
+    return _scrape_traffit_board(session, "stxnext", "STX Next")
+
+
+# ==============================================================================
 # Master orchestrator for all Direct Companies
 # ==============================================================================
 def scrape_direct_companies(browser=None, deep: bool = False) -> List[Dict[str, Any]]:
@@ -1222,9 +1795,16 @@ def scrape_direct_companies(browser=None, deep: bool = False) -> List[Dict[str, 
         ("Consdata", lambda: scrape_consdata(session)),
         ("Connectis", lambda: scrape_connectis(session)),
         ("Ailleron", lambda: scrape_ailleron(session)),
-        ("Altkom Software", lambda: scrape_altkom(session)),
+        ("Altkom Software", lambda: scrape_altkom(session) + _scrape_traffit_board(session, "asc", "Altkom Software", source_label="Direct: Altkom")),
         ("Billennium", lambda: scrape_billennium(session)),
         ("SentiOne", lambda: scrape_sentione(session)),
+        ("B2B Network", lambda: scrape_b2bnetwork(session)),
+        ("Soflab", lambda: scrape_soflab(session)),
+        ("Transition Technologies MS", lambda: scrape_ttms(session)),
+        ("Neontri", lambda: scrape_neontri(session)),
+        ("Apreel", lambda: scrape_apreel(session)),
+        ("STX Next", lambda: scrape_stxnext(session)),
+        ("ATS Direct Boards", lambda: scrape_ats_boards(session)),
     ]
 
     for comp_name, scraper_func in company_scrapers:

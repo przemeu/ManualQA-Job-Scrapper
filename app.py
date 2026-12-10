@@ -1,7 +1,11 @@
 from typing import Optional
 import csv
 import io
+import os
 import re
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(BASE_DIR, "static")
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response
@@ -9,7 +13,7 @@ from pydantic import BaseModel
 import sqlite3
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import database
 import notifier
 
@@ -39,6 +43,7 @@ class PipelineUpdate(BaseModel):
 
 class SettingsUpdate(BaseModel):
     auto_scan_enabled: str = "false"
+    auto_scan_recruiter_posts: Optional[str] = None
     scan_interval_minutes: str = "60"
     desktop_notifications: str = "true"
     telegram_notifications: str = "false"
@@ -81,19 +86,26 @@ def detect_source_from_url(url: str) -> str:
     if '4programmers.net' in u: return '4programmers'
     if 'rocketjobs.pl' in u: return 'RocketJobs'
     if 'qaboard.pl' in u: return 'QABoard'
+    if 'praca.pl' in u: return 'Praca.pl'
     if 'sii.pl' in u: return 'Direct: Sii'
     if 'astek.pl' in u: return 'Direct: ASTEK'
     if 'capgemini.com' in u: return 'Direct: Capgemini'
-    if 'jit.team' in u: return 'Direct: Jit Team'
+    if 'jit.team' in u or 'jit.traffit.com' in u: return 'Direct: Jit Team'
     if 'britenet.eu' in u or 'britenet.com.pl' in u: return 'Direct: Britenet'
     if 'bluesoft.com' in u: return 'Direct: BlueSoft'
     if 'scalo.traffit.com' in u or 'scalosoft.com' in u: return 'Direct: Scalo'
     if 'consdata.com' in u: return 'Direct: Consdata'
     if 'connectis.pl' in u: return 'Direct: Connectis'
     if 'ailleron.com' in u: return 'Direct: Ailleron'
-    if 'altkomsoftware.com' in u or 'altkomsoftware.pl' in u: return 'Direct: Altkom'
+    if 'altkomsoftware.com' in u or 'altkomsoftware.pl' in u or 'asc.traffit.com' in u: return 'Direct: Altkom'
     if 'billennium.com' in u: return 'Direct: Billennium'
     if 'senti.one' in u or 'senti1.traffit.com' in u or 'sentione.com' in u: return 'Direct: SentiOne'
+    if 'b2bnetwork' in u: return 'Direct: B2B Network'
+    if 'soflab' in u: return 'Direct: Soflab'
+    if 'ttms.traffit.com' in u: return 'Direct: TTMS'
+    if 'neontri' in u: return 'Direct: Neontri'
+    if 'apreel' in u: return 'Direct: Apreel'
+    if 'stxnext' in u: return 'Direct: STX Next'
     
     m = re.search(r'https?://(?:www\.)?([^/]+)', url)
     if m:
@@ -149,10 +161,10 @@ def scrape_metadata_from_url(url: str) -> dict:
                         company = clean_company_name(c_node.get_text(strip=True))
                     desc_node = li_soup.find(class_=lambda c: c and 'show-more-less-html__markup' in str(c))
                     if desc_node:
-                        description_text = desc_node.get_text(separator=' ', strip=True)
+                        description_text = desc_node.get_text(separator='\n', strip=True)
                     loc_nodes = [el.get_text(strip=True) for el in li_soup.find_all(class_=lambda c: c and 'topcard__flavor' in str(c))]
                     loc_text = ' '.join(loc_nodes)
-                    full_text = f"{title} {loc_text} {description_text}"
+                    full_text = f"{title} {loc_text}\n{description_text}"
                     is_remote = bool(re.search(r'(?i)\b(remote|zdaln\w*)\b', full_text)) or any(x in loc_text.lower() for x in ['poland', 'polska', 'remote', 'zdalna'])
                     city = parsers.extract_city(full_text)
                     if not city or city in ['Poland', 'Polska']:
@@ -181,6 +193,7 @@ def scrape_metadata_from_url(url: str) -> dict:
                             'contract_type': contract_type or 'B2B / UoP',
                             'published_at': published_at,
                             'tech_stack': li_stack,
+                            'portal_skills': [],
                             'description_snapshot': li_snapshot
                         }
             except Exception as e_li:
@@ -337,74 +350,140 @@ def scrape_metadata_from_url(url: str) -> dict:
     }
 
 
+def insert_scraped_jobs(new_jobs: list) -> tuple[list, int]:
+    """
+    Deduplicates scraped offers against existing DB records, validates title and must-have skills,
+    inserts new jobs into jobs.db, and returns (added_jobs_list, db_duplicates_count).
+    """
+    conn = database.get_db()
+    cursor = conn.cursor()
+
+    cursor.execute("SELECT title, company, url FROM jobs")
+    existing_urls = set()
+    existing_comp_titles = set()
+    for r in cursor.fetchall():
+        cu = parsers.clean_url(r['url'])
+        if cu:
+            existing_urls.add(cu)
+        nc = parsers.normalize_company(r['company'] or '')
+        nt = parsers.normalize_title(r['title'] or '')
+        if nc and nt and not parsers.is_generic_company(nc):
+            existing_comp_titles.add((nc, nt))
+
+    db_duplicates = 0
+    added_jobs = []
+    for job in new_jobs:
+        raw_url = job.get('url', '')
+        cu = parsers.clean_url(raw_url)
+        nc = parsers.normalize_company(job.get('company', ''))
+        nt = parsers.normalize_title(job.get('title', ''))
+
+        if cu in existing_urls or (nc and nt and not parsers.is_generic_company(nc) and (nc, nt) in existing_comp_titles):
+            db_duplicates += 1
+            continue
+
+        if cu:
+            existing_urls.add(cu)
+        if nc and nt and not parsers.is_generic_company(nc):
+            existing_comp_titles.add((nc, nt))
+
+        job_url = cu or raw_url
+        try:
+            if not parsers.is_title_valid(job.get('title', '')):
+                continue
+            raw_portal_skills = [s.strip() for s in (job.get('tech_stack') or '').split(',') if s.strip()]
+            if any(parsers.is_automation_skill(s) for s in raw_portal_skills):
+                continue
+            contract_type = job.get('contract_type') or database.infer_contract_type(job['title'], job_url, job['source'], job.get('pay', ''))
+            pub_date = job.get('published_at') or datetime.now().strftime('%Y-%m-%d')
+            if raw_portal_skills:
+                cleaned_skills = []
+                for s in raw_portal_skills:
+                    norm = parsers.clean_and_normalize_skill_tag(s)
+                    if norm and norm.lower() not in [x.lower() for x in cleaned_skills]:
+                        cleaned_skills.append(norm)
+                stack_tags = ", ".join(cleaned_skills[:9])
+            else:
+                stack_tags = ", ".join(parsers.extract_tech_stack(job['title'], max_tags=9))
+            snapshot_text = (job.get('description_snapshot') or '').strip()
+            cursor.execute(
+                "INSERT INTO jobs (title, company, url, source, city, pay, published_at, status, contract_type, tech_stack, description_snapshot, first_seen_at, repost_count) VALUES (?, ?, ?, ?, ?, ?, ?, 'NEW', ?, ?, ?, ?, 1)",
+                (job['title'], job.get('company', ''), job_url, job['source'], job.get('city', ''), job.get('pay', ''), pub_date, contract_type, stack_tags, snapshot_text, pub_date[:10])
+            )
+            added_jobs.append(job)
+        except sqlite3.IntegrityError:
+            db_duplicates += 1
+
+    conn.commit()
+    conn.close()
+    return added_jobs, db_duplicates
+
+
 def auto_scrape_and_notify():
     try:
+        import scraper
+        if getattr(scraper, "SCRAPER_STATE", {}).get("is_running"):
+            logger.info("Skipping auto-scan because a scan is already in progress.")
+            return
         now_iso = datetime.now(timezone.utc).isoformat()
         database.set_setting('last_scan_time', now_iso)
-        import scraper
         scrape_res = scraper.run_scraper(portal='ALL', deep=False)
+        if isinstance(scrape_res, dict) and scrape_res.get('already_running'):
+            return
         new_jobs = scrape_res.get('jobs', []) if isinstance(scrape_res, dict) else (scrape_res or [])
-        conn = database.get_db()
-        cursor = conn.cursor()
-        
-        # Build lookup of existing jobs in database for fast cross-portal deduplication
-        cursor.execute("SELECT title, company, url FROM jobs")
-        existing_urls = set()
-        existing_comp_titles = set()
-        for r in cursor.fetchall():
-            cu = parsers.clean_url(r['url'])
-            if cu:
-                existing_urls.add(cu)
-            nc = parsers.normalize_company(r['company'] or '')
-            nt = parsers.normalize_title(r['title'] or '')
-            if nc and nt and not parsers.is_generic_company(nc):
-                existing_comp_titles.add((nc, nt))
-
-        added_jobs = []
-        for job in new_jobs:
-            raw_url = job.get('url', '')
-            cu = parsers.clean_url(raw_url)
-            nc = parsers.normalize_company(job.get('company', ''))
-            nt = parsers.normalize_title(job.get('title', ''))
-
-            # Check duplicate against existing DB and already processed jobs
-            if cu in existing_urls or (nc and nt and not parsers.is_generic_company(nc) and (nc, nt) in existing_comp_titles):
-                continue
-
-            if cu:
-                existing_urls.add(cu)
-            if nc and nt and not parsers.is_generic_company(nc):
-                existing_comp_titles.add((nc, nt))
-
-            job_url = cu or raw_url
-            try:
-                contract_type = job.get('contract_type') or database.infer_contract_type(job['title'], job_url, job['source'], job.get('pay', ''))
-                pub_date = job.get('published_at') or datetime.now().strftime('%Y-%m-%d')
-                raw_portal_skills = [s.strip() for s in (job.get('tech_stack') or '').split(',') if s.strip()]
-                stack_tags = ", ".join(parsers.extract_tech_stack(f"{job['title']} {job_url.replace('-', ' ')}", max_tags=9, portal_skills=raw_portal_skills))
-                cursor.execute(
-                    "INSERT INTO jobs (title, company, url, source, city, pay, published_at, status, contract_type, tech_stack, first_seen_at, repost_count) VALUES (?, ?, ?, ?, ?, ?, ?, 'NEW', ?, ?, ?, 1)",
-                    (job['title'], job.get('company', ''), job_url, job['source'], job.get('city', ''), job.get('pay', ''), pub_date, contract_type, stack_tags, pub_date[:10])
-                )
-                added_jobs.append(job)
-            except sqlite3.IntegrityError:
-                pass
-        conn.commit()
-        conn.close()
+        added_jobs, _ = insert_scraped_jobs(new_jobs)
         
         if added_jobs:
             logger.info(f"Auto-scan found {len(added_jobs)} new jobs! Sending alerts...")
             notifier.notify_new_jobs(added_jobs)
         else:
             logger.info("Auto-scan completed: 0 new jobs.")
+
+        # Also scan LinkedIn Recruiter Posts in background if enabled & li_at cookie is configured and active
+        if database.get_setting('auto_scan_recruiter_posts', 'true').lower() == 'true':
+            li_status = _get_linkedin_cookie_status(force_refresh=False)
+            if li_status.get("valid"):
+                logger.info("Auto-scan: scanning LinkedIn Recruiter Posts (last 24h)...")
+                res_posts = scraper.scrape_linkedin_recruiter_posts(24)
+                if isinstance(res_posts, dict) and res_posts.get("cookie_expired"):
+                    _handle_li_cookie_expired(database.get_setting('linkedin_cookie_li_at', '').strip())
+                found_posts = res_posts.get("posts", []) if isinstance(res_posts, dict) else []
+                if found_posts:
+                    added_posts, _ = database.insert_recruiter_posts(found_posts)
+                    if added_posts:
+                        logger.info(f"Auto-scan found {len(added_posts)} new recruiter posts! Sending alerts...")
+                        notifier.notify_new_recruiter_posts(added_posts)
+            else:
+                logger.info("Auto-scan: skipping LinkedIn Recruiter Posts (li_at cookie missing or expired).")
     except Exception as e:
         logger.error(f"Error in auto_scrape_and_notify: {e}")
 
 async def background_scheduler_loop():
+    import ctypes
+    ES_CONTINUOUS = 0x80000000
+    ES_SYSTEM_REQUIRED = 0x00000001
+    
+    last_power_state = None
+    
     while True:
         try:
             await asyncio.sleep(20)
             auto_enabled = database.get_setting('auto_scan_enabled', 'false').lower() == 'true'
+            
+            # Prevent Windows from going to sleep while auto-scan is active, allowing display to turn off
+            if os.name == 'nt':
+                try:
+                    if auto_enabled and last_power_state != True:
+                        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+                        last_power_state = True
+                        logger.info("Windows Sleep prevented: system execution state kept awake for auto-scan (display sleep allowed)")
+                    elif not auto_enabled and last_power_state != False:
+                        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+                        last_power_state = False
+                        logger.info("Windows Sleep unblocked: system execution state reset to standard")
+                except Exception as p_err:
+                    logger.debug(f"Could not adjust Windows execution state: {p_err}")
+
             if not auto_enabled:
                 continue
                 
@@ -563,7 +642,57 @@ def enrich_jobs_list(rows, settings: dict) -> list:
         d['needs_followup'] = needs_followup
         d['has_snapshot'] = bool((d.get('description_snapshot') or '').strip())
 
+        # 5. Freshness (<24h / Today Sniper Badge)
+        today_str = now_dt.strftime('%Y-%m-%d')
+        pub_str = (d.get('published_at') or '')[:10]
+        created_str = (d.get('created_at') or '').strip()
+        is_fresh_24h = False
+        if pub_str == today_str:
+            is_fresh_24h = True
+        elif created_str and (not pub_str or pub_str >= (now_dt - timedelta(days=1)).strftime('%Y-%m-%d')):
+            try:
+                c_clean = created_str[:19].replace('T', ' ')
+                c_fmt = '%Y-%m-%d %H:%M:%S' if len(c_clean) > 10 else '%Y-%m-%d'
+                c_dt = datetime.strptime(c_clean, c_fmt)
+                if (now_dt - c_dt).total_seconds() <= 86400:
+                    is_fresh_24h = True
+            except Exception:
+                pass
+        d['is_fresh_24h'] = is_fresh_24h
+        d['quick_summary'] = parsers.extract_quick_summary(
+            d.get('title') or '',
+            d.get('description_snapshot') or d.get('notes') or '',
+            d.get('city') or ''
+        )
+        d['also_on'] = []
+        d['duplicate_of_id'] = None
+        d['_dedup_key'] = key
+
         enriched.append(d)
+
+    # Cross-portal deduplication: group identical (normalized_company, normalized_title)
+    groups = {}
+    for item in enriched:
+        k = item.pop('_dedup_key', None)
+        if k:
+            groups.setdefault(k, []).append(item)
+
+    for k, grp in groups.items():
+        if len(grp) < 2:
+            continue
+        # Prefer item with explicit pay, then newest id
+        def _has_pay(x):
+            p = (x.get('pay') or '').strip().lower()
+            return bool(p and p not in ('not given', 'nie podano', 'n/a', '-'))
+        canonical = max(grp, key=lambda x: (1 if _has_pay(x) else 0, int(x.get('id') or 0)))
+        others = [x for x in grp if x.get('id') != canonical.get('id')]
+        canonical['also_on'] = [
+            {"id": o.get('id'), "source": o.get('source') or 'Other', "url": o.get('url') or '', "pay": o.get('pay') or ''}
+            for o in others
+        ]
+        for o in others:
+            o['duplicate_of_id'] = canonical.get('id')
+
     return enriched
 
 @app.get("/api/jobs")
@@ -612,6 +741,12 @@ def get_jobs_counts():
         FROM jobs
     """)
     row = cursor.fetchone()
+    try:
+        cursor.execute("SELECT COUNT(*) as cnt FROM recruiter_posts WHERE status NOT IN ('DISMISSED', 'PROMOTED')")
+        posts_row = cursor.fetchone()
+        posts_count = (posts_row["cnt"] or 0) if posts_row else 0
+    except Exception:
+        posts_count = 0
     conn.close()
     acc_active = row["accepted_active"] or 0
     acc_total = row["accepted_total"] or 0
@@ -623,7 +758,8 @@ def get_jobs_counts():
         "ACCEPTED_TOTAL": acc_total,
         "GHOSTED": row["ghosted_count"] or 0,
         "IGNORED": row["ignored_count"] or 0,
-        "WRONG": row["wrong_count"] or 0
+        "WRONG": row["wrong_count"] or 0,
+        "POSTS": posts_count
     }
 
 @app.put("/api/jobs/{job_id}/status")
@@ -640,15 +776,24 @@ async def update_job_status(job_id: int, update: StatusUpdate):
     cursor = conn.cursor()
     cursor.execute("SELECT status, stage, description_snapshot FROM jobs WHERE id = ?", (job_id,))
     existing = cursor.fetchone()
-    old_status = (existing['status'] if existing else '') or 'NEW'
-    has_snap = bool((existing['description_snapshot'] if existing else '') or '')
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Job not found")
+    old_status = existing['status'] or 'NEW'
+    has_snap = bool(existing['description_snapshot'] or '')
     now_str = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
 
     if status_val == 'APPLIED':
-        cursor.execute(
-            "UPDATE jobs SET status = ?, is_manual = 0, stage = CASE WHEN stage IS NULL OR stage = '' THEN 'To Apply' ELSE stage END, stage_updated_at = ? WHERE id = ?",
-            (status_val, now_str, job_id)
-        )
+        if old_status not in ('APPLIED', 'ACCEPTED'):
+            cursor.execute(
+                "UPDATE jobs SET status = ?, is_manual = 0, stage = CASE WHEN stage IS NULL OR stage = '' THEN 'To Apply' ELSE stage END, stage_updated_at = ? WHERE id = ?",
+                (status_val, now_str, job_id)
+            )
+        else:
+            cursor.execute(
+                "UPDATE jobs SET status = ?, is_manual = 0, stage = CASE WHEN stage IS NULL OR stage = '' THEN 'To Apply' ELSE stage END WHERE id = ?",
+                (status_val, job_id)
+            )
     elif status_val in ['IGNORED', 'WRONG']:
         cursor.execute(
             "UPDATE jobs SET status = ?, is_manual = 0 WHERE id = ?",
@@ -671,6 +816,13 @@ async def update_job_status(job_id: int, update: StatusUpdate):
         asyncio.create_task(asyncio.to_thread(fetch_and_save_job_snapshot, job_id))
 
     return {"message": "Status updated"}
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job_endpoint(job_id: int):
+    deleted = database.delete_job(job_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {"message": "Job permanently deleted"}
 
 @app.get("/api/jobs/{job_id}/activity")
 def get_job_activity_endpoint(job_id: int):
@@ -701,6 +853,21 @@ def preview_url_endpoint(req: PreviewUrlRequest):
     raw_url = req.url.strip()
     if not raw_url:
         raise HTTPException(status_code=400, detail="URL cannot be empty")
+    if parsers.extract_linkedin_activity_urn(raw_url):
+        import scraper
+        p = scraper.fetch_single_linkedin_post(raw_url, force_accept=True)
+        if p and p.get("accepted"):
+            return {
+                "title": p.get("extracted_role") or "Manual QA / Tester (Recruiter Post)",
+                "company": p.get("company_inferred") or p.get("author_name") or "LinkedIn Recruiter",
+                "source": "LinkedIn Post",
+                "city": p.get("city") or "Remote",
+                "pay": p.get("pay") or "Not given",
+                "contract_type": p.get("contract_type") or "Not given",
+                "published_at": (p.get("published_at") or "")[:10] or datetime.now().strftime('%Y-%m-%d'),
+                "tech_stack": p.get("tech_stack") or "",
+                "description_snapshot": p.get("post_text") or ""
+            }
     meta = scrape_metadata_from_url(raw_url)
     return meta
 
@@ -769,8 +936,8 @@ def add_manual_job(req: ManualJobRequest):
     final_stack = meta.get('tech_stack') or ", ".join(parsers.extract_tech_stack(f"{final_title} {raw_url.replace('-', ' ')}", max_tags=9))
     final_snap = meta.get('description_snapshot') or ''
     cursor.execute(
-        "INSERT INTO jobs (title, company, url, source, city, pay, published_at, status, is_manual, contract_type, stage, tech_stack, description_snapshot) VALUES (?, ?, ?, ?, ?, ?, ?, 'NEW', 1, ?, 'To Apply', ?, ?)",
-        (final_title, final_company, raw_url, final_source, final_city, final_pay, final_published, final_contract, final_stack, final_snap)
+        "INSERT INTO jobs (title, company, url, source, city, pay, published_at, status, is_manual, contract_type, stage, tech_stack, description_snapshot, first_seen_at, repost_count) VALUES (?, ?, ?, ?, ?, ?, ?, 'NEW', 1, ?, 'To Apply', ?, ?, ?, 1)",
+        (final_title, final_company, clean_u, final_source, final_city, final_pay, final_published, final_contract, final_stack, final_snap, final_published[:10])
     )
     new_id = cursor.lastrowid
     conn.commit()
@@ -784,7 +951,7 @@ def add_manual_job(req: ManualJobRequest):
 
 @app.patch("/api/jobs/{job_id}/pipeline")
 def update_pipeline(job_id: int, update: PipelineUpdate):
-    database.update_job_pipeline(
+    ok = database.update_job_pipeline(
         job_id=job_id,
         stage=update.stage,
         notes=update.notes,
@@ -793,6 +960,8 @@ def update_pipeline(job_id: int, update: PipelineUpdate):
         description_snapshot=update.description_snapshot,
         tech_stack=update.tech_stack
     )
+    if not ok:
+        raise HTTPException(status_code=404, detail="Job not found")
     return {"message": "Pipeline updated", "job_id": job_id}
 
 @app.get("/api/export/csv")
@@ -1188,13 +1357,196 @@ def get_market_insights(scope: Optional[str] = "all"):
         }
     }
 
+_LI_COOKIE_STATUS_CACHE = {"ts": 0.0, "cookie": None, "status": None}
+
+
+def _handle_li_cookie_expired(li_at: str):
+    """Marks li_at as expired in DB and sends a one-shot Desktop/Telegram alert."""
+    database.set_setting('linkedin_cookie_expired_flag', 'true')
+    _LI_COOKIE_STATUS_CACHE["status"] = None
+    try:
+        last_alerted = database.get_setting('last_li_expired_alert_cookie', '').strip()
+        if li_at and last_alerted != li_at:
+            database.set_setting('last_li_expired_alert_cookie', li_at)
+            notifier.notify_linkedin_cookie_expired()
+    except Exception as e_alert:
+        logger.debug(f"Could not process cookie expiry alert: {e_alert}")
+
+
+def _get_linkedin_cookie_status(force_refresh: bool = False) -> dict:
+    import time as _time
+    import scraper
+    li_at = database.get_setting('linkedin_cookie_li_at', '').strip()
+    if not li_at:
+        return {"configured": False, "valid": False, "expired": False, "checked_at": _time.time()}
+
+    now = _time.time()
+    if not force_refresh:
+        expired_flag = database.get_setting('linkedin_cookie_expired_flag', 'false') == 'true'
+        status = {
+            "configured": True,
+            "valid": not expired_flag,
+            "expired": expired_flag,
+            "checked_at": now,
+        }
+        _LI_COOKIE_STATUS_CACHE["ts"] = now
+        _LI_COOKIE_STATUS_CACHE["cookie"] = li_at
+        _LI_COOKIE_STATUS_CACHE["status"] = status
+        return status
+
+    is_valid = scraper.is_linkedin_cookie_valid(li_at)
+    database.set_setting('linkedin_cookie_expired_flag', 'false' if is_valid else 'true')
+    status = {
+        "configured": True,
+        "valid": bool(is_valid),
+        "expired": not bool(is_valid),
+        "checked_at": now,
+    }
+    _LI_COOKIE_STATUS_CACHE["ts"] = now
+    _LI_COOKIE_STATUS_CACHE["cookie"] = li_at
+    _LI_COOKIE_STATUS_CACHE["status"] = status
+
+    if is_valid:
+        if database.get_setting('last_li_expired_alert_cookie', '').strip():
+            database.set_setting('last_li_expired_alert_cookie', '')
+    else:
+        _handle_li_cookie_expired(li_at)
+
+    return status
+
+
 @app.get("/api/settings")
 def get_settings():
     return database.get_all_settings()
 
+
+class LinkedInCookieSyncRequest(BaseModel):
+    li_at: str
+    extra_cookies: Optional[list] = None
+    user_agent: Optional[str] = None
+
+
+@app.get("/api/portals/health")
+def get_portals_health():
+    """Returns per-portal ingestion health (latest job date, 24h & 7d counts) across all tracked boards."""
+    conn = database.get_db()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT
+            CASE WHEN source LIKE 'Direct:%' THEN 'Direct + ATS' ELSE source END AS portal_group,
+            COUNT(*) AS total_cnt,
+            SUM(CASE WHEN datetime(created_at) >= datetime('now', '-1 day') THEN 1 ELSE 0 END) AS cnt_24h,
+            SUM(CASE WHEN datetime(created_at) >= datetime('now', '-7 days') THEN 1 ELSE 0 END) AS cnt_7d,
+            MAX(created_at) AS latest_at
+        FROM jobs
+        WHERE source IS NOT NULL AND source != ''
+        GROUP BY portal_group
+    """)
+    rows = {r["portal_group"]: dict(r) for r in cursor.fetchall()}
+
+    cursor.execute("""
+        SELECT
+            COUNT(*) AS total_cnt,
+            SUM(CASE WHEN datetime(created_at) >= datetime('now', '-1 day') THEN 1 ELSE 0 END) AS cnt_24h,
+            SUM(CASE WHEN datetime(created_at) >= datetime('now', '-7 days') THEN 1 ELSE 0 END) AS cnt_7d,
+            MAX(created_at) AS latest_at
+        FROM recruiter_posts
+    """)
+    rp_row = dict(cursor.fetchone() or {})
+    conn.close()
+
+    tracked_portals = [
+        ("LinkedIn", "LinkedIn"),
+        ("Pracuj", "Pracuj.pl"),
+        ("JJIT", "Just Join IT"),
+        ("NFJ", "No Fluff Jobs"),
+        ("QABoard", "QA Board"),
+        ("Protocol", "The Protocol"),
+        ("RocketJobs", "RocketJobs"),
+        ("Bulldog", "Bulldogjob"),
+        ("Solid", "Solid.jobs"),
+        ("4programmers", "4programmers"),
+        ("Praca.pl", "Praca.pl"),
+        ("Direct + ATS", "Direct + ATS"),
+    ]
+
+    now = datetime.now(timezone.utc)
+    result = []
+
+    def _build_entry(display_name: str, stats: dict) -> dict:
+        latest_raw = (stats or {}).get("latest_at") or ""
+        days_ago = None
+        if latest_raw:
+            try:
+                dt = datetime.fromisoformat(latest_raw.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                days_ago = max(0, int((now - dt).total_seconds() // 86400))
+            except Exception:
+                days_ago = None
+
+        if days_ago is not None and days_ago <= 3:
+            status = "active"
+        elif days_ago is not None and days_ago <= 10:
+            status = "stale"
+        else:
+            status = "inactive"
+
+        return {
+            "name": display_name,
+            "total": int((stats or {}).get("total_cnt") or 0),
+            "count_24h": int((stats or {}).get("cnt_24h") or 0),
+            "count_7d": int((stats or {}).get("cnt_7d") or 0),
+            "latest_at": latest_raw,
+            "days_ago": days_ago,
+            "status": status,
+        }
+
+    for src_key, label in tracked_portals:
+        result.append(_build_entry(label, rows.get(src_key, {})))
+    result.append(_build_entry("LI Recruiter Posts", rp_row))
+
+    return {"portals": result}
+
+
+@app.get("/api/settings/linkedin-status")
+def get_linkedin_cookie_status(refresh: bool = False):
+    return _get_linkedin_cookie_status(force_refresh=refresh)
+
+
+@app.post("/api/settings/linkedin-cookie")
+def sync_linkedin_cookie(req: LinkedInCookieSyncRequest):
+    import time as _time
+    new_val = (req.li_at or "").strip()
+    if not new_val:
+        raise HTTPException(status_code=400, detail="li_at cannot be empty")
+    current_val = database.get_setting('linkedin_cookie_li_at', '').strip()
+    updated = (new_val != current_val)
+    if updated:
+        database.set_setting('linkedin_cookie_li_at', new_val)
+        logger.info("LinkedIn li_at cookie updated via browser extension sync.")
+    if req.extra_cookies is not None:
+        database.set_setting('linkedin_extra_cookies_json', json.dumps(req.extra_cookies))
+    if req.user_agent:
+        database.set_setting('linkedin_user_agent', req.user_agent.strip())
+    # Trust live Brave session cookie without firing extra python-requests probes that could invalidate it
+    database.set_setting('linkedin_cookie_expired_flag', 'false')
+    database.set_setting('last_li_expired_alert_cookie', '')
+    li_status = {"configured": True, "valid": True, "expired": False, "checked_at": _time.time()}
+    _LI_COOKIE_STATUS_CACHE["ts"] = li_status["checked_at"]
+    _LI_COOKIE_STATUS_CACHE["cookie"] = new_val
+    _LI_COOKIE_STATUS_CACHE["status"] = li_status
+    return {
+        "ok": True,
+        "updated": updated,
+        "linkedin_status": li_status,
+    }
+
 @app.post("/api/settings")
 def save_settings(update: SettingsUpdate):
     database.set_setting('auto_scan_enabled', update.auto_scan_enabled)
+    if update.auto_scan_recruiter_posts is not None:
+        database.set_setting('auto_scan_recruiter_posts', update.auto_scan_recruiter_posts)
     database.set_setting('scan_interval_minutes', update.scan_interval_minutes)
     database.set_setting('desktop_notifications', update.desktop_notifications)
     database.set_setting('telegram_notifications', update.telegram_notifications)
@@ -1211,7 +1563,12 @@ def save_settings(update: SettingsUpdate):
         database.set_setting('zus_mode', update.zus_mode)
     if update.followup_days_threshold is not None:
         database.set_setting('followup_days_threshold', update.followup_days_threshold)
-    return {"message": "Settings saved successfully", "settings": database.get_all_settings()}
+    li_status = _get_linkedin_cookie_status(force_refresh=True)
+    return {
+        "message": "Settings saved successfully",
+        "settings": database.get_all_settings(),
+        "linkedin_status": li_status,
+    }
 
 @app.post("/api/test-notification")
 def test_notification(req: TestNotificationRequest):
@@ -1243,9 +1600,13 @@ def clean_database_duplicates_route():
 @app.post("/api/refresh")
 async def refresh_jobs(portal: str = 'ALL', deep: bool = False):
     import scraper
+    if getattr(scraper, "SCRAPER_STATE", {}).get("is_running"):
+        raise HTTPException(status_code=409, detail="Scan already running")
     
     # Run scraping orchestration in a background thread so live status polling works smoothly
     scrape_result = await asyncio.to_thread(scraper.run_scraper, portal, deep)
+    if isinstance(scrape_result, dict) and scrape_result.get("already_running"):
+        raise HTTPException(status_code=409, detail="Scan already running")
     if isinstance(scrape_result, dict):
         new_jobs = scrape_result.get("jobs", [])
         metrics = scrape_result.get("metrics", {})
@@ -1253,61 +1614,11 @@ async def refresh_jobs(portal: str = 'ALL', deep: bool = False):
         new_jobs = scrape_result
         metrics = {}
     
-    conn = database.get_db()
-    cursor = conn.cursor()
-    
-    # Build lookup of existing jobs in database for fast cross-portal deduplication
-    cursor.execute("SELECT title, company, url FROM jobs")
-    existing_urls = set()
-    existing_comp_titles = set()
-    for r in cursor.fetchall():
-        cu = parsers.clean_url(r['url'])
-        if cu:
-            existing_urls.add(cu)
-        nc = parsers.normalize_company(r['company'] or '')
-        nt = parsers.normalize_title(r['title'] or '')
-        if nc and nt and not parsers.is_generic_company(nc):
-            existing_comp_titles.add((nc, nt))
-
-    added = 0
-    db_duplicates = 0
-    added_jobs = []
-    for job in new_jobs:
-        raw_url = job.get('url', '')
-        cu = parsers.clean_url(raw_url)
-        nc = parsers.normalize_company(job.get('company', ''))
-        nt = parsers.normalize_title(job.get('title', ''))
-
-        # Check duplicate against existing DB and already processed jobs
-        if cu in existing_urls or (nc and nt and not parsers.is_generic_company(nc) and (nc, nt) in existing_comp_titles):
-            db_duplicates += 1
-            continue
-
-        if cu:
-            existing_urls.add(cu)
-        if nc and nt and not parsers.is_generic_company(nc):
-            existing_comp_titles.add((nc, nt))
-
-        job_url = cu or raw_url
-        try:
-            contract_type = job.get('contract_type') or database.infer_contract_type(job['title'], job_url, job['source'], job.get('pay', ''))
-            pub_date = job.get('published_at') or datetime.now().strftime('%Y-%m-%d')
-            raw_portal_skills = [s.strip() for s in (job.get('tech_stack') or '').split(',') if s.strip()]
-            stack_tags = ", ".join(parsers.extract_tech_stack(f"{job['title']} {job_url.replace('-', ' ')}", max_tags=9, portal_skills=raw_portal_skills))
-            cursor.execute(
-                "INSERT INTO jobs (title, company, url, source, city, pay, published_at, status, contract_type, tech_stack, first_seen_at, repost_count) VALUES (?, ?, ?, ?, ?, ?, ?, 'NEW', ?, ?, ?, 1)",
-                (job['title'], job.get('company', ''), job_url, job['source'], job.get('city', ''), job.get('pay', ''), pub_date, contract_type, stack_tags, pub_date[:10])
-            )
-            added += 1
-            added_jobs.append(job)
-        except sqlite3.IntegrityError:
-            db_duplicates += 1
-            
-    conn.commit()
-    conn.close()
+    added_jobs, db_duplicates = await asyncio.to_thread(insert_scraped_jobs, new_jobs)
+    added = len(added_jobs)
     
     if added_jobs:
-        notifier.notify_new_jobs(added_jobs)
+        await asyncio.to_thread(notifier.notify_new_jobs, added_jobs)
         
     y_duplicates = metrics.get("duplicates", 0) + db_duplicates
     z_automation = metrics.get("automation_rejected", 0)
@@ -1335,12 +1646,191 @@ async def refresh_jobs(portal: str = 'ALL', deep: bool = False):
         }
     }
 
+# ==========================================
+# LinkedIn Recruiter Posts (Last 24h) Routes
+# ==========================================
+
+class RecruiterPostUrlRequest(BaseModel):
+    url: str
+    force: bool = True
+
+class RecruiterPostStatusUpdate(BaseModel):
+    status: str
+
+class RecruiterPostPromoteRequest(BaseModel):
+    target_status: str = "APPLIED"
+    target_stage: str = "To Apply"
+
+def _enrich_recruiter_post_row(p: dict) -> dict:
+    pub_iso, hours_ago = parsers.decode_linkedin_activity_timestamp(p.get("activity_urn") or p.get("url") or "")
+    p["hours_ago"] = hours_ago
+    p["posted_iso"] = pub_iso or p.get("published_at") or p.get("created_at") or ""
+    p["post_url"] = p.get("url") or p.get("post_url") or ""
+    p["extracted_title"] = p.get("extracted_role") or p.get("extracted_title") or "Manual QA / Tester (Recruiter Post)"
+    p["location"] = p.get("city") or p.get("location") or "Remote"
+    p["posted_at"] = p.get("published_at") or pub_iso or p.get("created_at") or ""
+    p["quick_summary"] = parsers.extract_quick_summary(
+        p.get("extracted_role") or p.get("extracted_title") or "",
+        p.get("post_text") or "",
+        p.get("city") or ""
+    )
+    return p
+
+@app.get("/api/recruiter-posts")
+def list_recruiter_posts(status: Optional[str] = None):
+    posts = database.get_recruiter_posts(status)
+    return [_enrich_recruiter_post_row(p) for p in posts]
+
+@app.post("/api/recruiter-posts/scan")
+async def scan_recruiter_posts_endpoint(hours: int = 24):
+    import scraper
+    hours_clamped = max(1, min(168, int(hours or 24)))
+    res = await asyncio.to_thread(scraper.scrape_linkedin_recruiter_posts, hours_clamped)
+    if res.get("already_running"):
+        raise HTTPException(status_code=409, detail="A LinkedIn posts scan is already running")
+    found_posts = res.get("posts", [])
+    added_posts, duplicates = await asyncio.to_thread(database.insert_recruiter_posts, found_posts)
+    metrics = res.get("metrics", {})
+    total_scanned = metrics.get("scanned", 0)
+    added_count = len(added_posts)
+    if res.get("cookie_used"):
+        cookie_mode = "Authenticated LinkedIn Content Search"
+    elif res.get("cookie_expired"):
+        cookie_mode = "Public Search Fallback — your li_at cookie in Settings is expired"
+    else:
+        cookie_mode = "Public Search + Activity URN Decoder"
+    msg = (
+        f"Scanned {total_scanned} recent LinkedIn posts ({hours_clamped}h window via {cookie_mode}): "
+        f"{added_count} new matching recruiter posts added ({duplicates} already in list)."
+    )
+    return {
+        "message": msg,
+        "cookie_used": bool(res.get("cookie_used")),
+        "cookie_expired": bool(res.get("cookie_expired")),
+        "added_count": added_count,
+        "duplicates": duplicates,
+        "summary": metrics,
+        "posts": [_enrich_recruiter_post_row(p) for p in added_posts]
+    }
+
+@app.post("/api/recruiter-posts/add-url")
+async def add_recruiter_post_by_url(req: RecruiterPostUrlRequest):
+    import scraper
+    raw_url = (req.url or "").strip()
+    if not raw_url:
+        raise HTTPException(status_code=400, detail="Post URL cannot be empty")
+    strict_res = await asyncio.to_thread(scraper.fetch_single_linkedin_post, raw_url, False)
+    passed_strict = bool(strict_res and strict_res.get("accepted"))
+    strict_reason = (strict_res or {}).get("reject_reason") if not passed_strict else None
+
+    post_data = strict_res if passed_strict else await asyncio.to_thread(scraper.fetch_single_linkedin_post, raw_url, req.force)
+    if not post_data or not post_data.get("accepted"):
+        raise HTTPException(status_code=400, detail=(post_data or {}).get("reject_reason") or "Could not extract LinkedIn activity URN from URL")
+
+    added, dup_count = await asyncio.to_thread(database.insert_recruiter_posts, [post_data])
+    all_rows = database.get_recruiter_posts("ALL")
+    saved = next((r for r in all_rows if r.get("activity_urn") == post_data.get("activity_urn")), post_data)
+    saved = _enrich_recruiter_post_row(saved)
+    return {
+        "ok": True,
+        "already_existed": dup_count > 0 and len(added) == 0,
+        "passed_strict_filter": passed_strict,
+        "strict_reject_reason": strict_reason,
+        "post": saved,
+        "message": "Recruiter post added!" if added else "Recruiter post already in your list!"
+    }
+
+@app.put("/api/recruiter-posts/{post_id}/status")
+def update_recruiter_post_status_endpoint(post_id: int, update: RecruiterPostStatusUpdate):
+    valid = {"NEW", "SAVED", "DISMISSED", "PROMOTED"}
+    st = (update.status or "").strip().upper()
+    if st not in valid:
+        raise HTTPException(status_code=400, detail=f"Invalid status: {st}")
+    ok = database.update_recruiter_post_status(post_id, st)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Recruiter post not found")
+    return {"message": f"Post status updated to {st}", "status": st}
+
+@app.post("/api/recruiter-posts/{post_id}/promote")
+def promote_recruiter_post_to_job(post_id: int, req: Optional[RecruiterPostPromoteRequest] = None):
+    post = database.get_recruiter_post_by_id(post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Recruiter post not found")
+    target_status = (req.target_status if req else "APPLIED").upper()
+    if target_status not in ("APPLIED", "NEW"):
+        target_status = "APPLIED"
+    target_stage = (req.target_stage if req else "To Apply") or "To Apply"
+
+    title = (post.get("extracted_role") or post.get("extracted_title") or "Manual QA / Tester (Recruiter Post)").strip()
+    company = (post.get("company_inferred") or post.get("author_name") or "LinkedIn Recruiter").strip()
+    raw_url = (post.get("url") or post.get("post_url") or "").strip()
+    url = parsers.clean_url(raw_url) or raw_url
+    urn = (post.get("activity_urn") or "").strip()
+    city = (post.get("city") or post.get("location") or "Remote").strip()
+    pay = (post.get("pay") or "Not given").strip()
+    contract_type = (post.get("contract_type") or "Not given").strip()
+    published_at = (post.get("published_at") or post.get("posted_at") or datetime.now().strftime("%Y-%m-%d"))[:10]
+    tech_stack = post.get("tech_stack") or ""
+    author_info = f"Recruiter: {post.get('author_name') or 'Unknown'}"
+    if post.get("author_headline"):
+        author_info += f" ({post.get('author_headline')})"
+    snapshot = f"{author_info}\nPost URL: {url}\n\n{post.get('post_text') or ''}".strip()
+    now_str = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+
+    conn = database.get_db()
+    cursor = conn.cursor()
+    existing = None
+    if urn:
+        cursor.execute("SELECT * FROM jobs WHERE url LIKE ?", (f"%{urn}%",))
+        r_urn = cursor.fetchone()
+        if r_urn:
+            existing = dict(r_urn)
+    if not existing:
+        existing = database.find_duplicate_job(title, company, url, cursor)
+    if existing:
+        job_id = existing["id"]
+        cursor.execute(
+            "UPDATE jobs SET status = ?, stage = ?, stage_updated_at = ? WHERE id = ?",
+            (target_status, target_stage, now_str, job_id)
+        )
+    else:
+        cursor.execute(
+            """INSERT INTO jobs
+               (title, company, url, source, city, pay, published_at, status, is_manual,
+                contract_type, stage, stage_updated_at, notes, tech_stack, description_snapshot,
+                first_seen_at, repost_count)
+               VALUES (?, ?, ?, 'LinkedIn Post', ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 1)""",
+            (
+                title, company, url, city, pay, published_at, target_status,
+                contract_type, target_stage, now_str, author_info, tech_stack, snapshot,
+                published_at
+            )
+        )
+        job_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+
+    database.update_recruiter_post_status(post_id, "PROMOTED")
+    return {
+        "message": f"Promoted recruiter post to {'Accepted (' + target_stage + ')' if target_status == 'APPLIED' else 'NEW'} queue!",
+        "job_id": job_id,
+        "target_status": target_status,
+        "target_stage": target_stage
+    }
+
+@app.delete("/api/recruiter-posts/{post_id}")
+def delete_recruiter_post_endpoint(post_id: int):
+    ok = database.delete_recruiter_post(post_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Recruiter post not found")
+    return {"message": "Recruiter post deleted"}
+
 # Mount static files
-app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.get("/")
 def read_root():
-    return FileResponse("static/index.html")
+    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
 
 if __name__ == "__main__":
     import uvicorn

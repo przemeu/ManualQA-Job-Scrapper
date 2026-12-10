@@ -19,6 +19,11 @@ jobs.db
 snapshots/
 scan_audit_report.json
 
+# Local backups and scratch/experimental scripts
+backups/
+scratch/
+*.zip
+
 # IDE & OS
 .vscode/
 .idea/

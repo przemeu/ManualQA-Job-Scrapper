@@ -1,5 +1,6 @@
 from playwright.sync_api import sync_playwright
 from bs4 import BeautifulSoup
+from typing import Optional, Dict, Any, List
 import parsers
 import logging
 import time
@@ -7,8 +8,12 @@ import json
 import re
 import requests
 import urllib.request
+import threading
 from datetime import datetime
 import company_scrapers
+
+_SCRAPER_LOCK = threading.Lock()
+_POSTS_SCRAPER_LOCK = threading.Lock()
 
 METRICS = {
     "scanned": 0,
@@ -110,6 +115,40 @@ def record_accepted(portal: str, title: str = ""):
         "reason": "Passed filters"
     })
     update_progress(portal, title, f"Accepted: {title}" if title else "Accepted")
+
+KNOWN_DB_URLS = set()
+KNOWN_COMP_TITLES = set()
+
+def load_known_db_fingerprints():
+    """Loads canonical URLs and (company, title) pairs from jobs.db for fast delta skipping."""
+    global KNOWN_DB_URLS, KNOWN_COMP_TITLES
+    try:
+        import database
+        conn = database.get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT url, company, title FROM jobs")
+        rows = cur.fetchall()
+        conn.close()
+        KNOWN_DB_URLS = {parsers.clean_url(r['url']) for r in rows if r['url']}
+        KNOWN_COMP_TITLES = {
+            (parsers.normalize_company(r['company'] or ''), parsers.normalize_title(r['title'] or ''))
+            for r in rows
+            if r['company'] and r['title'] and not parsers.is_generic_company(parsers.normalize_company(r['company'] or ''))
+        }
+    except Exception as e:
+        logger.debug(f"Could not preload known DB fingerprints: {e}")
+
+def is_known_url_in_db(url: str) -> bool:
+    if not url or not KNOWN_DB_URLS:
+        return False
+    cu = parsers.clean_url(url)
+    return bool(cu and cu in KNOWN_DB_URLS)
+
+def record_known_duplicate(portal: str, title_or_url: str = ""):
+    global SCRAPER_STATE, METRICS
+    METRICS["duplicates"] += 1
+    SCRAPER_STATE["duplicates"] += 1
+    update_progress(portal, title_or_url, f"Skipped known offer: {title_or_url[:50]}")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -266,16 +305,16 @@ def scrape_jjit(browser, deep=False):
     urls = list(set(urls))
     
     for url in urls:
+        if is_known_url_in_db(url):
+            record_scanned("JJIT", url)
+            record_known_duplicate("JJIT", url.split('/job-offer/')[-1])
+            continue
         # Fast pre-filter by URL slug before navigating (skips 80%+ of unwanted page loads)
         slug = url.split('/job-offer/')[-1].split('?')[0].lower()
-        if any(kw in slug for kw in [
-            'automation', 'automatyz', 'sdet', 'developer', 'programista',
-            'architect', 'devops', 'sysadmin', 'penetration', 'pentest',
-            'performance', 'wydajnosc', 'release-manager', 'intern', 'staz',
-            'trener', 'trainer', 'python', 'java', 'c-sharp', 'golang', 'rust'
-        ]):
+        slug_reject_reason = parsers.should_reject_url_slug(slug)
+        if slug_reject_reason:
             record_scanned("JJIT", url)
-            if any(kw in slug for kw in ['automation', 'automatyz', 'sdet', 'python', 'java', 'c-sharp']):
+            if slug_reject_reason == 'AUTOMATION':
                 record_rejected_automation("JJIT", slug)
             else:
                 record_rejected_other("JJIT", slug, "Title")
@@ -297,7 +336,7 @@ def scrape_jjit(browser, deep=False):
             
             if not parsers.is_title_valid(title):
                 logger.info(f"  REJECTED (JJIT) title: {title}")
-                if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+                if parsers.is_automation_title(title):
                     record_rejected_automation("JJIT", title)
                 else:
                     record_rejected_other("JJIT", title, "Title")
@@ -389,33 +428,23 @@ def scrape_jjit(browser, deep=False):
                 
             main_node = soup.find('main') or soup
             main_text = main_node.get_text(separator=' ')
-                
-            # Check contract
-            if not parsers.CONTRACT_REGEX.search(main_text):
-                logger.info(f"  REJECTED (JJIT) contract: {title}")
-                record_rejected_other("JJIT", title, "Contract")
-                continue
             
             # Check automation tools in requirements & technology chips
+            portal_skills = parsers.extract_portal_required_skills(soup, 'JJIT')
+            if portal_skills and any(parsers.is_automation_skill(s) for s in portal_skills):
+                logger.info(f"  REJECTED (JJIT) automation skill in required stack: {title} ({portal_skills})")
+                record_rejected_automation("JJIT", title)
+                continue
+
             has_auto_tools = False
             for s in soup.find_all('script', type='application/ld+json'):
                 if s.string:
                     try:
                         d = json.loads(s.string)
                         desc = d.get('description', '')
-                        if desc and parsers.AUTOMATION_TOOLS_REGEX.search(desc):
-                            for req_word in ['wymagania', 'oczekujemy', 'requirements', 'must have', 'required']:
-                                if req_word in desc.lower():
-                                    idx = desc.lower().find(req_word)
-                                    req_slice = desc[idx:idx+900]
-                                    # Exclude nice-to-have / mile widziane sections
-                                    for nth in ['mile widziane', 'nice to have', 'dodatkowym atutem', 'opcjonalnie', 'mile widziana']:
-                                        if nth in req_slice.lower():
-                                            nth_idx = req_slice.lower().find(nth)
-                                            req_slice = req_slice[:nth_idx]
-                                    if parsers.AUTOMATION_TOOLS_REGEX.search(req_slice):
-                                        has_auto_tools = True
-                                        break
+                        if desc and parsers.is_automation_in_must_have_description(desc):
+                            has_auto_tools = True
+                            break
                     except: pass
                     
             if not has_auto_tools:
@@ -428,10 +457,7 @@ def scrape_jjit(browser, deep=False):
                         parent = sec_el.find_next(['ul', 'ol', 'div'])
                         if parent:
                             p_text = parent.get_text(separator=' ')[:1500]
-                            for nth in ['mile widziane', 'nice to have', 'dodatkowym atutem', 'opcjonalnie']:
-                                if nth in p_text.lower():
-                                    p_text = p_text[:p_text.lower().find(nth)]
-                            if parsers.AUTOMATION_TOOLS_REGEX.search(p_text):
+                            if parsers.is_automation_in_must_have_description(p_text):
                                 has_auto_tools = True
                                 break
                     if has_auto_tools:
@@ -571,22 +597,23 @@ def scrape_nfj(browser, deep=False):
                 # 1. Title validation (Manual QA only)
                 if not parsers.is_title_valid(title):
                     logger.info(f"  REJECTED (NFJ) title: {title}")
-                    if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+                    if parsers.is_automation_title(title):
                         record_rejected_automation("NFJ", title)
                     else:
                         record_rejected_other("NFJ", title, "Title")
                     continue
                     
-                # 2. Automation tools in requirements / technology
+                # 2. Automation tools in must-have requirements only
                 tiles = p.get('tiles', {}).get('values', [])
-                req_skills = [t.get('value', '') for t in tiles if isinstance(t, dict) and t.get('type') != 'jobLanguage']
-                tech = p.get('technology', '')
-                if tech:
-                    req_skills.append(tech)
+                req_skills = [
+                    t.get('value', '') for t in tiles
+                    if isinstance(t, dict)
+                    and str(t.get('type') or '').lower() in ('requirement', 'must', 'musthave', 'must-have')
+                ]
                 
                 has_auto_tools = False
                 for r in req_skills:
-                    if parsers.AUTOMATION_TOOLS_REGEX.search(r):
+                    if parsers.is_automation_skill(r):
                         has_auto_tools = True
                         break
                 if has_auto_tools:
@@ -752,6 +779,9 @@ def scrape_pracuj(browser, deep=False):
                             seen_urls.add(job_url)
                             
                             record_scanned("Pracuj", title or job_url)
+                            if is_known_url_in_db(job_url):
+                                record_known_duplicate("Pracuj", title or job_url)
+                                continue
                             
                             if not title:
                                 continue
@@ -759,17 +789,17 @@ def scrape_pracuj(browser, deep=False):
                             # 1. Title filter
                             if not parsers.is_title_valid(title):
                                 logger.info(f"  REJECTED (Pracuj) title: {title}")
-                                if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+                                if parsers.is_automation_title(title):
                                     record_rejected_automation("Pracuj", title)
                                 else:
                                     record_rejected_other("Pracuj", title, "Title")
                                 continue
                                 
-                            # 2. Automation tech filter (unless title explicitly specifies manual)
-                            is_explicitly_manual = bool(re.search(r'(?i)\b(manual\w*|testy\s*manualne)\b', title))
-                            tech_list = g.get("technologies", [])
+                            # 2. Automation tech filter (strictly expected/must-have technologies, ignoring optional/nice-to-have)
+                            optional_techs = {str(opt).lower().strip() for opt in (g.get("technologiesOptional") or [])}
+                            tech_list = g.get("technologiesExpected") or [t for t in g.get("technologies", []) if str(t).lower().strip() not in optional_techs]
                             tech_text = " ".join([str(t) for t in tech_list])
-                            if not is_explicitly_manual and parsers.AUTOMATION_TOOLS_REGEX.search(tech_text):
+                            if parsers.is_automation_skill(tech_text) or any(parsers.is_automation_skill(str(t)) for t in tech_list):
                                 logger.info(f"  REJECTED (Pracuj) automation tech: {title}")
                                 record_rejected_automation("Pracuj", title)
                                 continue
@@ -794,7 +824,42 @@ def scrape_pracuj(browser, deep=False):
                                 logger.info(f"  REJECTED (Pracuj) contract: {title} ({contract_str})")
                                 record_rejected_other("Pracuj", title, "Contract")
                                 continue
-                                
+
+                            # 5. Requirements section automation check (detail page / JSON sections, ignoring optional/nice-to-have)
+                            req_text_parts = []
+                            for sec in (g.get("sections") or []):
+                                if isinstance(sec, dict):
+                                    sec_type = str(sec.get("sectionType") or sec.get("title") or "").lower()
+                                    if any(k in sec_type for k in ["requirements", "wymagania", "expected", "obowiązkowe"]):
+                                        req_text_parts.append(json.dumps(sec, ensure_ascii=False))
+                            detail_desc = "\n".join(req_text_parts)
+                            portal_skills = [str(t) for t in (tech_list or []) if t]
+                            if not detail_desc and job_url:
+                                det_page = context.new_page()
+                                try:
+                                    det_page.goto(job_url, wait_until="domcontentloaded", timeout=15000)
+                                    det_soup = BeautifulSoup(det_page.content(), "html.parser")
+                                    if not portal_skills:
+                                        portal_skills = parsers.extract_portal_required_skills(det_soup, "PRACUJ")
+                                    req_sec = det_soup.find(attrs={"data-test": "section-requirements"})
+                                    if req_sec:
+                                        for opt_sub in req_sec.find_all(attrs={"data-test": lambda v: v and "optional" in str(v).lower()}):
+                                            opt_sub.decompose()
+                                        detail_desc = req_sec.get_text(separator="\n", strip=True)
+                                    else:
+                                        for nav_el in det_soup.find_all(["header", "footer", "nav", "aside"]):
+                                            nav_el.decompose()
+                                        detail_desc = (det_soup.find("main") or det_soup).get_text(separator="\n", strip=True)
+                                except Exception as e_det:
+                                    logger.debug(f"Could not inspect Pracuj detail page {job_url}: {e_det}")
+                                finally:
+                                    det_page.close()
+
+                            if (portal_skills and any(parsers.is_automation_skill(s) for s in portal_skills)) or (detail_desc and parsers.is_automation_in_must_have_description(detail_desc)):
+                                logger.info(f"  REJECTED (Pracuj) automation in requirements: {title}")
+                                record_rejected_automation("Pracuj", title)
+                                continue
+
                             # Format city
                             if is_remote and not has_tricity:
                                 city_display = "Remote"
@@ -804,10 +869,10 @@ def scrape_pracuj(browser, deep=False):
                                 city_display = workplace or "Gdańsk"
                                 
                             # Salary & publication date
-                            salary = g.get("salaryDisplayText") or "Not disclosed"
+                            salary = g.get("salaryDisplayText") or "Not given"
                             pub_iso = g.get("lastPublicated") or g.get("initialPublicated") or ""
                             pub_date = pub_iso[:10] if pub_iso else ""
-                            stack_tags = ", ".join(parsers.extract_tech_stack(title, max_tags=9, portal_skills=[str(t) for t in (tech_list or []) if t]))
+                            stack_tags = ", ".join(parsers.extract_tech_stack(f"{title}\n{detail_desc}", max_tags=9, portal_skills=portal_skills))
                             
                             jobs.append({
                                 'title': title,
@@ -884,6 +949,9 @@ def scrape_protocol(browser, deep=False):
                 seen_urls.add(job_url)
                 
                 record_scanned("Protocol", title or job_url)
+                if is_known_url_in_db(job_url):
+                    record_known_duplicate("Protocol", title or job_url)
+                    continue
                 
                 if not title:
                     continue
@@ -891,16 +959,17 @@ def scrape_protocol(browser, deep=False):
                 # 1. Title validation
                 if not parsers.is_title_valid(title):
                     logger.info(f"  REJECTED (Protocol) title: {title}")
-                    if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+                    if parsers.is_automation_title(title):
                         record_rejected_automation("Protocol", title)
                     else:
                         record_rejected_other("Protocol", title, "Title")
                     continue
                     
-                # 2. Technologies / automation check
-                techs = o.get("technologies", [])
+                # 2. Technologies / automation check (strictly expected/must-have technologies, ignoring optional/nice-to-have)
+                optional_techs = {str(opt).lower().strip() for opt in (o.get("technologiesOptional") or [])}
+                techs = o.get("technologiesExpected") or [t for t in o.get("technologies", []) if str(t).lower().strip() not in optional_techs]
                 tech_str = " ".join([str(t) for t in techs])
-                if parsers.AUTOMATION_TOOLS_REGEX.search(tech_str):
+                if parsers.is_automation_skill(tech_str) or any(parsers.is_automation_skill(str(t)) for t in techs):
                     logger.info(f"  REJECTED (Protocol) automation tech: {title}")
                     record_rejected_automation("Protocol", title)
                     continue
@@ -915,9 +984,39 @@ def scrape_protocol(browser, deep=False):
                     logger.info(f"  REJECTED (Protocol) location: {title}")
                     record_rejected_other("Protocol", title, "Location")
                     continue
+
+                # 3b. Requirements section automation check (strictly required, ignoring optional/nice-to-have)
+                req_items = o.get("requirementsExpected") or o.get("requirements") or []
+                detail_desc = "\n".join(str(x) for x in req_items if x) if isinstance(req_items, list) else str(req_items or "")
+                portal_skills = [str(t) for t in (techs or []) if t]
+                if not detail_desc and job_url:
+                    det_page = context.new_page()
+                    try:
+                        det_page.goto(job_url, wait_until="domcontentloaded", timeout=15000)
+                        det_soup = BeautifulSoup(det_page.content(), "html.parser")
+                        if not portal_skills:
+                            portal_skills = parsers.extract_portal_required_skills(det_soup, "PROTOCOL")
+                        req_sec = det_soup.find(attrs={"data-test": "section-requirements"})
+                        if req_sec:
+                            for opt_sub in req_sec.find_all(attrs={"data-test": lambda v: v and "optional" in str(v).lower()}):
+                                opt_sub.decompose()
+                            detail_desc = req_sec.get_text(separator="\n", strip=True)
+                        else:
+                            for nav_el in det_soup.find_all(["header", "footer", "nav", "aside"]):
+                                nav_el.decompose()
+                            detail_desc = (det_soup.find("main") or det_soup).get_text(separator="\n", strip=True)
+                    except Exception as e_det:
+                        logger.debug(f"Could not inspect Protocol detail page {job_url}: {e_det}")
+                    finally:
+                        det_page.close()
+
+                if (portal_skills and any(parsers.is_automation_skill(s) for s in portal_skills)) or (detail_desc and parsers.is_automation_in_must_have_description(detail_desc)):
+                    logger.info(f"  REJECTED (Protocol) automation in requirements: {title}")
+                    record_rejected_automation("Protocol", title)
+                    continue
                     
                 # 4. Salary extraction
-                sal_str = "Not disclosed"
+                sal_str = "Not given"
                 for toc in (o.get("typesOfContracts") or []):
                     sal = toc.get("salary")
                     if sal:
@@ -934,7 +1033,7 @@ def scrape_protocol(browser, deep=False):
                             sal_str = f"od {f} {curr} {kind} / {unit}".strip()
                         break
                         
-                if sal_str == "Not disclosed" and o.get("salary"):
+                if sal_str == "Not given" and o.get("salary"):
                     sal = o.get("salary")
                     f = sal.get("from")
                     t = sal.get("to")
@@ -960,7 +1059,7 @@ def scrape_protocol(browser, deep=False):
                 # 6. Date
                 pub_iso = o.get("publicationDateUtc", "")
                 pub_date = pub_iso[:10] if pub_iso else ""
-                stack_tags = ", ".join(parsers.extract_tech_stack(title, max_tags=9, portal_skills=[str(t) for t in (techs or []) if t]))
+                stack_tags = ", ".join(parsers.extract_tech_stack(f"{title}\n{detail_desc}", max_tags=9, portal_skills=portal_skills))
                 
                 jobs.append({
                     'title': title,
@@ -1019,16 +1118,16 @@ def scrape_bulldogjob(browser, deep=False):
     logger.info(f"Bulldogjob total unique URLs to visit: {len(all_urls)}")
     
     for url in all_urls:
+        if is_known_url_in_db(url):
+            record_scanned("Bulldog", url)
+            record_known_duplicate("Bulldog", url.split('/companies/jobs/')[-1])
+            continue
         # Fast pre-filter by URL slug before navigating
         slug = url.split('/companies/jobs/')[-1].lower()
-        if any(kw in slug for kw in [
-            'automation', 'automatyz', 'sdet', 'developer', 'programista',
-            'architect', 'devops', 'sysadmin', 'penetration', 'pentest',
-            'performance', 'wydajnosc', 'release-manager', 'intern', 'staz',
-            'trener', 'trainer', 'python', 'java', 'c-sharp'
-        ]):
+        slug_reject_reason = parsers.should_reject_url_slug(slug)
+        if slug_reject_reason:
             record_scanned("Bulldog", url)
-            if any(kw in slug for kw in ['automation', 'automatyz', 'sdet', 'python', 'java', 'c-sharp']):
+            if slug_reject_reason == 'AUTOMATION':
                 record_rejected_automation("Bulldog", slug)
             else:
                 record_rejected_other("Bulldog", slug, "Title")
@@ -1064,7 +1163,7 @@ def scrape_bulldogjob(browser, deep=False):
                 
             if not title or not parsers.is_title_valid(title):
                 logger.info(f"  REJECTED (Bulldog) title: {title}")
-                if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+                if parsers.is_automation_title(title):
                     record_rejected_automation("Bulldog", title)
                 else:
                     record_rejected_other("Bulldog", title, "Title")
@@ -1105,40 +1204,14 @@ def scrape_bulldogjob(browser, deep=False):
                 record_rejected_other("Bulldog", title, "Location")
                 continue
                 
-            # Contract check
-            text_content = soup.get_text(separator=' ', strip=True)
-            emp_type = str(ld_data.get('employmentType', ''))
-            has_contract = bool(parsers.CONTRACT_REGEX.search(emp_type) or parsers.CONTRACT_REGEX.search(text_content))
-            if not has_contract:
-                logger.info(f"  REJECTED (Bulldog) contract: {title} @ {company}")
-                record_rejected_other("Bulldog", title, "Contract")
-                continue
-                
-            # Automation tools check
-            skills = ld_data.get('skills') or ''
-            if isinstance(skills, list):
-                skills = ' '.join(str(s) for s in skills if s)
-            else:
-                skills = str(skills)
+            # Automation tools check in must-have requirements only (strictly ignoring nice-to-have / mile widziane)
             desc = str(ld_data.get('description') or '')
-            
+            portal_skills = parsers.extract_portal_required_skills(soup, 'Bulldog')
             has_auto = False
-            if skills and parsers.AUTOMATION_TOOLS_REGEX.search(skills):
+            if portal_skills and any(parsers.is_automation_skill(s) for s in portal_skills):
                 has_auto = True
-            elif desc:
-                for req_word in ['wymagania', 'oczekujemy', 'requirements', 'must have', 'required']:
-                    if req_word in desc.lower():
-                        idx = desc.lower().find(req_word)
-                        req_slice = desc[idx:]
-                        end_idx = 900
-                        for marker in ['mile widziane', 'nice to have', 'dodatkowym atutem', 'oferujemy', 'we offer', 'benefity']:
-                            m_idx = req_slice.lower().find(marker)
-                            if m_idx != -1 and 0 < m_idx < end_idx:
-                                end_idx = m_idx
-                        chunk = req_slice[:end_idx]
-                        if parsers.AUTOMATION_TOOLS_REGEX.search(chunk):
-                            has_auto = True
-                            break
+            elif desc and parsers.is_automation_in_must_have_description(desc):
+                has_auto = True
                             
             if has_auto:
                 logger.info(f"  REJECTED (Bulldog) automation tools: {title} @ {company}")
@@ -1175,9 +1248,11 @@ def scrape_bulldogjob(browser, deep=False):
             if pub_date:
                 pub_date = parsers.format_date_str(str(pub_date))
                 
-            if is_hybrid:
+            is_hybrid = bool(re.search(r'(?i)\b(hybryd\w*|hybrid)\b', h_text)) and not is_remote
+            is_office = bool(re.search(r'(?i)\b(stacjonarn\w*|on-?site|office|biur\w*)\b', h_text)) and not is_remote and not is_hybrid
+            if is_hybrid and city:
                 city_display = f"{city} (Hybrid)"
-            elif is_office:
+            elif is_office and city:
                 city_display = f"{city} (Office)"
             elif is_remote and city:
                 city_display = f"{city} / Remote"
@@ -1235,8 +1310,11 @@ def scrape_solidjobs(browser, deep=False):
     for query_url in search_queries:
         try:
             page.goto(query_url, wait_until="domcontentloaded", timeout=15000)
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(1200)
             dismiss_cookie_consent(page)
+            for _ in range(2):
+                page.mouse.wheel(0, 1800)
+                page.wait_for_timeout(600)
             
             soup = BeautifulSoup(page.content(), 'html.parser')
             for a in soup.find_all('a', href=True):
@@ -1252,16 +1330,16 @@ def scrape_solidjobs(browser, deep=False):
     logger.info(f"Solid.jobs total unique URLs to visit: {len(all_urls)}")
     
     for url in all_urls:
+        if is_known_url_in_db(url):
+            record_scanned("Solid", url)
+            record_known_duplicate("Solid", url.split('/offer/')[-1])
+            continue
         # Fast pre-filter by URL slug before navigating
         slug = url.split('/offer/')[-1].lower()
-        if any(kw in slug for kw in [
-            'automation', 'automatyz', 'sdet', 'developer', 'programista',
-            'architect', 'devops', 'sysadmin', 'penetration', 'pentest',
-            'performance', 'wydajnosc', 'release-manager', 'intern', 'staz',
-            'trener', 'trainer', 'python', 'java', 'c-sharp'
-        ]):
+        slug_reject_reason = parsers.should_reject_url_slug(slug)
+        if slug_reject_reason:
             record_scanned("Solid", url)
-            if any(kw in slug for kw in ['automation', 'automatyz', 'sdet', 'python', 'java', 'c-sharp']):
+            if slug_reject_reason == 'AUTOMATION':
                 record_rejected_automation("Solid", slug)
             else:
                 record_rejected_other("Solid", slug, "Title")
@@ -1295,7 +1373,7 @@ def scrape_solidjobs(browser, deep=False):
             
             if not title or not parsers.is_title_valid(title):
                 logger.info(f"  REJECTED (Solid) title: {title}")
-                if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+                if parsers.is_automation_title(title):
                     record_rejected_automation("Solid", title)
                 else:
                     record_rejected_other("Solid", title, "Title")
@@ -1342,40 +1420,14 @@ def scrape_solidjobs(browser, deep=False):
                 record_rejected_other("Solid", title, "Location")
                 continue
                 
-            # Contract check
-            text_content = soup.get_text(separator=' ', strip=True)
-            emp_type = str(ld_data.get('employmentType') or '')
-            has_contract = bool(parsers.CONTRACT_REGEX.search(emp_type) or parsers.CONTRACT_REGEX.search(text_content))
-            if not has_contract:
-                logger.info(f"  REJECTED (Solid) contract: {title} @ {company}")
-                record_rejected_other("Solid", title, "Contract")
-                continue
-                
-            # Automation tools check in requirements (ignoring nice-to-have / mile widziane)
-            skills = ld_data.get('skills') or ''
-            if isinstance(skills, list):
-                skills = ' '.join(str(s) for s in skills if s)
-            else:
-                skills = str(skills)
+            # Automation tools check in strictly must-have requirements (ignoring nice-to-have / mile widziane)
             desc = str(ld_data.get('description') or '')
-            
             has_auto = False
-            if skills and parsers.AUTOMATION_TOOLS_REGEX.search(skills):
+            portal_skills = parsers.extract_portal_required_skills(soup, 'SOLID')
+            if portal_skills and any(parsers.is_automation_skill(s) for s in portal_skills):
                 has_auto = True
-            elif desc:
-                for req_word in ['wymagania', 'oczekujemy', 'requirements', 'must have', 'required']:
-                    if req_word in desc.lower():
-                        idx = desc.lower().find(req_word)
-                        req_slice = desc[idx:]
-                        end_idx = 900
-                        for marker in ['mile widziane', 'nice to have', 'dodatkowym atutem', 'oferujemy', 'we offer', 'benefity']:
-                            m_idx = req_slice.lower().find(marker)
-                            if m_idx != -1 and 0 < m_idx < end_idx:
-                                end_idx = m_idx
-                        chunk = req_slice[:end_idx]
-                        if parsers.AUTOMATION_TOOLS_REGEX.search(chunk):
-                            has_auto = True
-                            break
+            elif desc and parsers.is_automation_in_must_have_description(desc):
+                has_auto = True
                             
             if has_auto:
                 logger.info(f"  REJECTED (Solid) automation tools: {title} @ {company}")
@@ -1411,9 +1463,11 @@ def scrape_solidjobs(browser, deep=False):
             if pub_date:
                 pub_date = parsers.format_date_str(str(pub_date))
                 
-            if is_hybrid:
+            is_hybrid = ('hybrydowo' in hero_text.lower() or 'hybrid' in hero_text.lower()) and not is_remote
+            is_office = ('stacjonarnie' in hero_text.lower() or 'biur' in hero_text.lower()) and not is_remote and not is_hybrid
+            if is_hybrid and city:
                 city_display = f"{city} (Hybrid)"
-            elif is_office:
+            elif is_office and city:
                 city_display = f"{city} (Office)"
             elif is_remote and city:
                 city_display = f"{city} / Remote"
@@ -1487,16 +1541,16 @@ def scrape_4programmers(browser, deep=False):
     logger.info(f"4programmers total unique URLs to visit: {len(all_urls)}")
     
     for url in all_urls:
+        if is_known_url_in_db(url):
+            record_scanned("4prog", url)
+            record_known_duplicate("4prog", url.split('/Praca/')[-1])
+            continue
         # Fast pre-filter by URL slug before navigating
         slug = url.split('/Praca/')[-1].lower()
-        if any(kw in slug for kw in [
-            'automation', 'automatyz', 'sdet', 'developer', 'programista',
-            'architect', 'devops', 'sysadmin', 'penetration', 'pentest',
-            'performance', 'wydajnosc', 'release-manager', 'intern', 'staz',
-            'trener', 'trainer', 'python', 'java', 'c-sharp'
-        ]):
+        slug_reject_reason = parsers.should_reject_url_slug(slug)
+        if slug_reject_reason:
             record_scanned("4prog", url)
-            if any(kw in slug for kw in ['automation', 'automatyz', 'sdet', 'python', 'java', 'c-sharp']):
+            if slug_reject_reason == 'AUTOMATION':
                 record_rejected_automation("4prog", slug)
             else:
                 record_rejected_other("4prog", slug, "Title")
@@ -1519,7 +1573,7 @@ def scrape_4programmers(browser, deep=False):
             
             if not title or not parsers.is_title_valid(title):
                 logger.info(f"  REJECTED (4programmers) title: {title}")
-                if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+                if parsers.is_automation_title(title):
                     record_rejected_automation("4prog", title)
                 else:
                     record_rejected_other("4prog", title, "Title")
@@ -1528,7 +1582,10 @@ def scrape_4programmers(browser, deep=False):
             comp_a = soup.find('a', href=lambda h: h and '/Praca/Firma/' in h)
             company = comp_a.get_text(strip=True) if comp_a else "Unknown"
             
-            text_content = soup.get_text(separator=' ', strip=True)
+            for nav_el in soup.find_all(['header', 'footer', 'nav', 'aside']):
+                nav_el.decompose()
+            main_node = soup.find('main') or soup.find('article') or soup.find(id='job-offer') or soup
+            text_content = main_node.get_text(separator='\n', strip=True)
             
             # Location check
             is_remote = bool(parsers.REMOTE_REGEX.search(text_content) or 'zdalna' in text_content.lower())
@@ -1542,28 +1599,10 @@ def scrape_4programmers(browser, deep=False):
                 record_rejected_other("4prog", title, "Location")
                 continue
                 
-            # Contract check
-            has_contract = bool(parsers.CONTRACT_REGEX.search(text_content))
-            if not has_contract:
-                logger.info(f"  REJECTED (4programmers) contract: {title} @ {company}")
-                record_rejected_other("4prog", title, "Contract")
-                continue
-                
-            # Automation tools in requirements
+            # Automation tools in must-have requirements only (ignoring nice-to-have / mile widziane)
             has_auto = False
-            for req_word in ['wymagania', 'oczekujemy', 'requirements', 'must have', 'required']:
-                if req_word in text_content.lower():
-                    idx = text_content.lower().find(req_word)
-                    req_slice = text_content[idx:]
-                    end_idx = 900
-                    for marker in ['mile widziane', 'nice to have', 'dodatkowym atutem', 'oferujemy', 'we offer']:
-                        m_idx = req_slice.lower().find(marker)
-                        if m_idx != -1 and 0 < m_idx < end_idx:
-                            end_idx = m_idx
-                    chunk = req_slice[:end_idx]
-                    if parsers.AUTOMATION_TOOLS_REGEX.search(chunk):
-                        has_auto = True
-                        break
+            if text_content and parsers.is_automation_in_must_have_description(text_content):
+                has_auto = True
                         
             if has_auto:
                 logger.info(f"  REJECTED (4programmers) automation tools: {title} @ {company}")
@@ -1576,9 +1615,11 @@ def scrape_4programmers(browser, deep=False):
             if m_pay:
                 pay = m_pay.group(0).strip()
                 
-            if is_hybrid:
+            is_hybrid = bool(re.search(r'(?i)\b(hybryd\w*|hybrid)\b', text_content)) and not is_remote
+            is_office = bool(re.search(r'(?i)\b(stacjonarn\w*|on-?site)\b', text_content)) and not is_remote and not is_hybrid
+            if is_hybrid and city:
                 city_display = f"{city} (Hybrid)"
-            elif is_office:
+            elif is_office and city:
                 city_display = f"{city} (Office)"
             elif is_remote and city:
                 city_display = f"{city} / Remote"
@@ -1609,51 +1650,79 @@ def scrape_4programmers(browser, deep=False):
     return jobs
 
 
+def _get_linkedin_playwright_session(li_at: str) -> tuple[str, list]:
+    """Builds User-Agent and full LinkedIn cookie list (li_at + synced Brave session cookies) for Playwright."""
+    import database
+    ua = database.get_setting('linkedin_user_agent', '').strip() or (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    )
+    cookies = [{'name': 'li_at', 'value': li_at, 'domain': '.linkedin.com', 'path': '/'}]
+    extra_raw = database.get_setting('linkedin_extra_cookies_json', '').strip()
+    if extra_raw:
+        try:
+            extra_list = json.loads(extra_raw)
+            if isinstance(extra_list, list):
+                for c in extra_list:
+                    if isinstance(c, dict) and c.get('name') and c.get('value') and c.get('name') != 'li_at':
+                        cookies.append({
+                            'name': str(c['name']),
+                            'value': str(c['value']),
+                            'domain': str(c.get('domain') or '.linkedin.com'),
+                            'path': str(c.get('path') or '/')
+                        })
+        except Exception:
+            pass
+    return ua, cookies
+
+
 def is_linkedin_cookie_valid(cookie_val: str) -> bool:
+    """
+    Verifies LinkedIn li_at cookie using Playwright with the synced browser User-Agent & session cookies
+    (never via bare python-requests, which triggers LinkedIn anti-hijacking and invalidates the user's session).
+    """
     if not cookie_val:
         return False
     try:
-        chk = requests.get(
-            "https://www.linkedin.com/feed/",
-            cookies={'li_at': cookie_val},
-            allow_redirects=False,
-            headers={'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"},
-            timeout=5
-        )
-        return chk.status_code == 200
-    except Exception:
+        ua, cookies = _get_linkedin_playwright_session(cookie_val)
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=['--disable-blink-features=AutomationControlled', '--no-sandbox', '--disable-dev-shm-usage']
+            )
+            try:
+                ctx = browser.new_context(user_agent=ua, viewport={"width": 1280, "height": 900})
+                ctx.add_cookies(cookies)
+                pg = ctx.new_page()
+                pg.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded", timeout=12000)
+                pg.wait_for_timeout(1200)
+                final_url = (pg.url or "").lower()
+                return ('/feed' in final_url) and not any(x in final_url for x in ['/login', '/authwall', '/signup', '/checkpoint'])
+            finally:
+                browser.close()
+    except Exception as e:
+        logger.debug(f"Playwright cookie check failed: {e}")
         return False
 
 
 def scrape_linkedin(browser, deep=False):
-    import database
-    li_at = database.get_setting('linkedin_cookie_li_at', '').strip()
+    # Always use Guest Mode for bulk job-board searches so frequent 30-min scans never trigger
+    # LinkedIn session-hijacking detection or log the user out of Brave.
     context = browser.new_context(
         user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         viewport={"width": 1280, "height": 900}
     )
-    valid_cookie = is_linkedin_cookie_valid(li_at) if li_at else False
-    if valid_cookie:
-        logger.info("Scraping LinkedIn (authenticated session via verified li_at)...")
-        try:
-            context.add_cookies([{
-                'name': 'li_at',
-                'value': li_at,
-                'domain': '.linkedin.com',
-                'path': '/'
-            }])
-        except Exception as e:
-            logger.warning(f"Could not set li_at cookie: {e}")
-    else:
-        if li_at:
-            logger.warning("LinkedIn li_at cookie is expired or invalid (causes redirect loop). Using Guest Mode to prevent hangs.")
-        else:
-            logger.info("Scraping LinkedIn (guest mode)...")
+    logger.info("Scraping LinkedIn (guest mode)...")
         
     update_progress("LinkedIn", "", "Scanning LinkedIn QA listings...")
     jobs = []
     
     search_queries = [
+        # 0. SNIPER QUERIES: Past 1 Hour (f_TPR=r3600) & Past 24 Hours (f_TPR=r86400) for earliest-applier advantage
+        ("https://www.linkedin.com/jobs/search?keywords=Tester%20Manualny&location=Poland&f_WT=2&f_TPR=r86400&sortBy=DD", True),
+        ("https://www.linkedin.com/jobs/search?keywords=Manual%20QA&location=Poland&f_WT=2&f_TPR=r86400&sortBy=DD", True),
+        ("https://www.linkedin.com/jobs/search?keywords=QA&location=Gda%C5%84sk&f_TPR=r86400&sortBy=DD", False),
+        ("https://www.linkedin.com/jobs/search?keywords=Tester&location=Gda%C5%84sk&f_TPR=r86400&sortBy=DD", False),
+        ("https://www.linkedin.com/jobs/search?keywords=Tester&location=Poland&f_WT=2&f_TPR=r3600&sortBy=DD", True),
         # 1. Pomerania Local queries (Gdańsk, Gdynia, Sopot/Tricity) prioritized first
         ("https://www.linkedin.com/jobs/search?keywords=QA&location=Gda%C5%84sk&sortBy=DD", False),
         ("https://www.linkedin.com/jobs/search?keywords=Tester&location=Gda%C5%84sk&sortBy=DD", False),
@@ -1707,14 +1776,17 @@ def scrape_linkedin(browser, deep=False):
                 raw_url = link_el['href'] if link_el else ''
                 clean_url = raw_url.split('?')[0] if raw_url else ''
                 
-                if clean_url and clean_url not in card_data:
-                    card_data[clean_url] = {
-                        'title': title,
-                        'company': company,
-                        'location': loc,
-                        'pub_date': pub_date,
-                        'is_remote': default_remote
-                    }
+                if clean_url:
+                    if clean_url not in card_data:
+                        card_data[clean_url] = {
+                            'title': title,
+                            'company': company,
+                            'location': loc,
+                            'pub_date': pub_date,
+                            'is_remote': default_remote
+                        }
+                    elif default_remote:
+                        card_data[clean_url]['is_remote'] = True
         except Exception as e:
             logger.warning(f"Could not load LinkedIn query {query_url}: {e}")
             if "ERR_TOO_MANY_REDIRECTS" in str(e):
@@ -1736,7 +1808,7 @@ def scrape_linkedin(browser, deep=False):
         title = item['title']
         record_scanned("LinkedIn", title or url)
         if not title or not parsers.is_title_valid(title):
-            if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+            if parsers.is_automation_title(title):
                 record_rejected_automation("LinkedIn", title)
             else:
                 record_rejected_other("LinkedIn", title, "Title")
@@ -1747,7 +1819,7 @@ def scrape_linkedin(browser, deep=False):
         is_hybrid = bool(re.search(r'(?i)\b(hybrid|hybryd\w*)\b', loc + ' ' + title))
         is_onsite = bool(re.search(r'(?i)\b(on-site|na miejscu|stacjonarn\w*)\b', loc + ' ' + title))
         has_other_city = bool(parsers.NON_POMERANIA_CITIES_REGEX.search(loc + ' ' + title))
-        is_explicit_remote = bool(re.search(r'(?i)\b(remote|zdaln\w*)\b', loc + ' ' + title))
+        is_explicit_remote = bool(re.search(r'(?i)\b(remote|zdaln\w*)\b', loc + ' ' + title)) or bool(item.get('is_remote'))
         
         # 1. Reject if hybrid or on-site in non-Pomerania city
         if is_hybrid and not is_pomerania:
@@ -1802,23 +1874,26 @@ def scrape_linkedin(browser, deep=False):
         
         # Priority order:
         # 0: Pomerania and not in DB (brand new local Gdańsk/Gdynia/Sopot offers)
-        # 1: Pomerania and already in DB
-        # 2: Remote and not in DB (brand new remote offers)
+        # 1: Remote and not in DB (brand new remote offers)
+        # 2: Pomerania and already in DB
         # 3: Remote and already in DB
         if is_pom and not in_db:
             return 0
-        elif is_pom and in_db:
-            return 1
         elif not in_db:
+            return 1
+        elif is_pom and in_db:
             return 2
         else:
             return 3
 
     candidates.sort(key=candidate_sort_key)
     
-    # Inspect up to 35 in normal, 70 in deep
-    limit = 70 if deep else 35
+    # Inspect up to 60 in normal, 100 in deep
+    limit = 100 if deep else 60
     for url, item in candidates[:limit]:
+        if is_candidate_in_db((url, item)) or is_known_url_in_db(url):
+            record_known_duplicate("LinkedIn", item.get('title') or url)
+            continue
         job_page = context.new_page()
         try:
             job_page.goto(url, wait_until="domcontentloaded", timeout=12000)
@@ -1838,7 +1913,7 @@ def scrape_linkedin(browser, deep=False):
                             break
                     except: pass
                     
-            desc = str(ld_data.get('description') or soup.get_text(separator=' ', strip=True))
+            desc = str(ld_data.get('description') or soup.get_text(separator='\n', strip=True))
             
             # --- Location & Hybrid Verification ---
             ld_locality = ""
@@ -1866,67 +1941,60 @@ def scrape_linkedin(browser, deep=False):
             has_remote_pill = 'remote' in page_pills or 'zdalna' in page_pills or 'praca zdalna' in page_pills or bool(re.search(r'(?i)[✓✔]?\s*remote\b', topcard_loc))
             has_hybrid_pill = 'hybrid' in page_pills or 'hybrydowa' in page_pills or 'praca hybrydowa' in page_pills or bool(re.search(r'(?i)[✓✔]?\s*hybrid\b', topcard_loc))
             has_onsite_pill = 'on-site' in page_pills or 'stacjonarna' in page_pills or bool(re.search(r'(?i)[✓✔]?\s*on-site\b', topcard_loc))
-            
+
+            # Combine location context + description for thorough hybrid/on-site detection
+            full_context_text = f"{combined_loc_text}\n{desc}"
+
             is_hybrid_desc = has_hybrid_pill or bool(re.search(
                 r'(?i)\b(hybryd\w*|hybrid\w*|model\s+hybrydowy|praca\s+hybrydowa|system\s+hybrydowy|dni\s+(?:w|z)\s+biura|z\s+biura\s+(?:w|we)\b|office\s+presence|work\s+from\s+(?:the\s+)?office|days?\s+from\s+(?:the\s+)?office|days?\s+(?:a|per)\s+(?:week|month)\s+in\s+(?:the\s+)?office|in-office|in\s+office|willing\s+to\s+work\s+in\s+hybrid|hybrid\s+model)\b',
-                desc + ' ' + combined_loc_text
+                full_context_text
             )) or bool(re.search(r'(?i)\bhybrid\b', topcard_loc))
             
             is_onsite_desc = has_onsite_pill or bool(re.search(
-                r'(?i)\b(stacjonarn\w*|on-site|onsite|100%\s*stacjonarnie|praca\s+z\s+biura|office-based|work\s+on-site|based\s+in\s+our\s+office)\b',
-                desc + ' ' + combined_loc_text
+                r'(?i)\b(stacjonarn\w*|on-site|onsite|100%\s*stacjonarnie|praca\s+z\s+biura|office-based|work\s+on-site|based\s+in\s+our\s+office|work\s+arrangement:\s*onsite)\b',
+                full_context_text
             )) or bool(re.search(r'(?i)\bon-site\b', topcard_loc))
-            
-            has_other_city = bool(parsers.NON_POMERANIA_CITIES_REGEX.search(combined_loc_text)) or bool(parsers.NON_POMERANIA_CITIES_REGEX.search(desc))
-            
-            # REJECT if hybrid outside Pomerania
+
+            has_other_city = bool(parsers.NON_POMERANIA_CITIES_REGEX.search(combined_loc_text))
+
+            # 1. REJECT if hybrid outside Pomerania (e.g. Warsaw hybrid)
             if is_hybrid_desc and not is_pomerania:
                 logger.info(f"  REJECTED (LinkedIn) non-Pomerania hybrid: {item['title']} @ {combined_loc_text[:60]}")
                 record_rejected_other("LinkedIn", item['title'], "Location")
                 continue
                 
-            # REJECT if on-site outside Pomerania
+            # 2. REJECT if on-site outside Pomerania (e.g. Warsaw onsite)
             if is_onsite_desc and not is_pomerania:
                 logger.info(f"  REJECTED (LinkedIn) non-Pomerania on-site: {item['title']} @ {combined_loc_text[:60]}")
                 record_rejected_other("LinkedIn", item['title'], "Location")
                 continue
+
+            # 3. Explicit 100% remote evaluation
+            has_explicit_remote_mention = bool(re.search(r'(?i)\b(100%\s*remote|fully\s*remote|ca[łl]kowicie\s*zdalnie|w\s*pe[łl]ni\s*zdalnie|praca\s*zdalna|100%\s*zdaln\w*)\b', topcard_loc + ' ' + desc))
+            is_100_remote = (
+                (ld_loc_type == 'TELECOMMUTE')
+                or has_remote_pill
+                or (not has_other_city and bool(item.get('is_remote')))
+                or has_explicit_remote_mention
+            ) and not is_hybrid_desc and not is_onsite_desc
                 
-            # REJECT if located in another city and not TELECOMMUTE and not explicitly 100% remote
-            is_100_remote = (ld_loc_type == 'TELECOMMUTE') or has_remote_pill or bool(re.search(r'(?i)\b(100%\s*remote|fully\s*remote|ca[łl]kowicie\s*zdalnie|w\s*pe[łl]ni\s*zdalnie)\b', topcard_loc + ' ' + desc))
-            
-            # If it mentions another city and is not in Pomerania, it MUST be strictly 100% remote without any office visits
+            # 4. If it mentions another city and is not in Pomerania, it MUST be explicitly 100% remote
             if has_other_city and not is_pomerania:
                 if not is_100_remote:
                     logger.info(f"  REJECTED (LinkedIn) other city not 100% remote: {item['title']} @ {combined_loc_text[:60]}")
                     record_rejected_other("LinkedIn", item['title'], "Location")
                     continue
-                # Even if 100% remote tag exists, if description mentions hybrid or days from office outside Pomerania, reject!
-                if is_hybrid_desc or is_onsite_desc:
-                    logger.info(f"  REJECTED (LinkedIn) pseudo-remote with non-Pomerania office requirement: {item['title']} @ {combined_loc_text[:60]}")
-                    record_rejected_other("LinkedIn", item['title'], "Location")
-                    continue
             
-            # If not Pomerania and not explicitly remote / telecommute at all
+            # 5. If not Pomerania and not explicitly remote / telecommute at all
             if not is_pomerania and not is_100_remote and ld_loc_type != 'TELECOMMUTE' and not re.search(r'(?i)\b(remote|zdalnie)\b', topcard_loc + ' ' + item['location']):
                 logger.info(f"  REJECTED (LinkedIn) not remote and not Pomerania: {item['title']} @ {combined_loc_text[:60]}")
                 record_rejected_other("LinkedIn", item['title'], "Location")
                 continue
 
-            # Check automation tools in requirements
+            # Check automation tools in must-have requirements only (ignoring nice-to-have / mile widziane)
             has_auto = False
-            for req_word in ['wymagania', 'oczekujemy', 'requirements', 'must have', 'required', 'qualifications']:
-                if req_word in desc.lower():
-                    idx = desc.lower().find(req_word)
-                    req_slice = desc[idx:]
-                    end_idx = 900
-                    for marker in ['mile widziane', 'nice to have', 'dodatkowym atutem', 'oferujemy', 'we offer', 'benefity']:
-                        m_idx = req_slice.lower().find(marker)
-                        if m_idx != -1 and 0 < m_idx < end_idx:
-                            end_idx = m_idx
-                    chunk = req_slice[:end_idx]
-                    if parsers.AUTOMATION_TOOLS_REGEX.search(chunk):
-                        has_auto = True
-                        break
+            if desc and parsers.is_automation_in_must_have_description(desc):
+                has_auto = True
                         
             if has_auto:
                 logger.info(f"  REJECTED (LinkedIn) automation tools: {item['title']} @ {item['company']}")
@@ -2104,19 +2172,13 @@ def scrape_rocketjobs(browser, deep=False):
         
         # 1. Title validation
         if not parsers.is_title_valid(title):
-            if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+            if parsers.is_automation_title(title):
                 record_rejected_automation("Rocket", title)
             else:
                 record_rejected_other("Rocket", title, "Title")
             continue
             
-        # 2. Automation tools in card text
-        if parsers.AUTOMATION_TOOLS_REGEX.search(card_text) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', card_text):
-            record_rejected_automation("Rocket", title)
-            logger.info(f"  REJECTED (RocketJobs) automation: {title} @ {company}")
-            continue
-            
-        # 3. Location filter
+        # 2. Location filter
         is_remote = bool(re.search(r'(?i)zdalnie|remote', card_text))
         is_tricity = bool(parsers.POMERANIA_REGEX.search(card_text))
         if not is_remote and not is_tricity:
@@ -2230,7 +2292,7 @@ def scrape_qaboard(browser, deep=False):
             # 2. Title filter (Strict Manual QA only)
             if not parsers.is_title_valid(title):
                 logger.info(f"  REJECTED (QABoard) title: {title}")
-                if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+                if parsers.is_automation_title(title):
                     record_rejected_automation("QABoard", title)
                 else:
                     record_rejected_other("QABoard", title, "Title")
@@ -2245,11 +2307,11 @@ def scrape_qaboard(browser, deep=False):
                 and str(s.get('skillLevel') or '').lower() not in ('nicetohave', 'nice-to-have', 'optional')
             ]
             skills_text = ' '.join(skills)
-            if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+            if parsers.is_automation_title(title):
                 logger.info(f"  REJECTED (QABoard) automation: {title}")
                 record_rejected_automation("QABoard", title)
                 continue
-            if skills_text and (parsers.AUTOMATION_TOOLS_REGEX.search(skills_text) or re.search(r'(?i)\b(test\s*automation|automatyzacj\w*|robot\s*framework|pytest)\b', skills_text)):
+            if skills_text and parsers.is_automation_skill(skills_text):
                 logger.info(f"  REJECTED (QABoard) automation skills: {title} ({skills_text})")
                 record_rejected_automation("QABoard", title)
                 continue
@@ -2340,7 +2402,7 @@ def scrape_qaboard(browser, deep=False):
             tech_text = " ".join(str(t) for t in techs)
             
             # 1. Main role filter
-            if any(k in main_role.lower() for k in ['automation', 'automatyz', 'sdet', 'manager', 'lead', 'coordinator', 'koordynator']):
+            if any(k in main_role.lower() for k in ['automation', 'automatyz', 'sdet', 'manager']):
                 logger.info(f"  REJECTED (QABoard) direct role: {title} ({main_role})")
                 record_rejected_automation("QABoard", title)
                 continue
@@ -2348,18 +2410,18 @@ def scrape_qaboard(browser, deep=False):
             # 2. Title filter
             if not parsers.is_title_valid(title):
                 logger.info(f"  REJECTED (QABoard) title: {title}")
-                if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+                if parsers.is_automation_title(title):
                     record_rejected_automation("QABoard", title)
                 else:
                     record_rejected_other("QABoard", title, "Title")
                 continue
                 
             # 3. Technologies check
-            if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+            if parsers.is_automation_title(title):
                 logger.info(f"  REJECTED (QABoard) automation: {title}")
                 record_rejected_automation("QABoard", title)
                 continue
-            if tech_text and parsers.AUTOMATION_TOOLS_REGEX.search(tech_text):
+            if tech_text and parsers.is_automation_skill(tech_text):
                 logger.info(f"  REJECTED (QABoard) direct automation techs: {title} ({tech_text})")
                 record_rejected_automation("QABoard", title)
                 continue
@@ -2477,15 +2539,10 @@ def scrape_qaboard(browser, deep=False):
                 
                 if not parsers.is_title_valid(title):
                     logger.info(f"  REJECTED (QABoard) title: {title}")
-                    if parsers.AUTOMATION_TOOLS_REGEX.search(title) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', title):
+                    if parsers.is_automation_title(title):
                         record_rejected_automation("QABoard", title)
                     else:
                         record_rejected_other("QABoard", title, "Title")
-                    continue
-                    
-                if parsers.AUTOMATION_TOOLS_REGEX.search(card_text) or re.search(r'(?i)\b(automation|automatyzacj\w*|automatyzuj\w*|sdet)\b', card_text):
-                    logger.info(f"  REJECTED (QABoard) automation: {title}")
-                    record_rejected_automation("QABoard", title)
                     continue
                     
                 is_remote = bool(re.search(r'(?i)\bzdalnie\b|\bremote\b', card_text))
@@ -2549,109 +2606,659 @@ def scrape_qaboard(browser, deep=False):
     return jobs
 
 
+# ==============================================================================
+# LinkedIn Recruiter Feed Posts Scraper (urn:li:activity:... from last 24h)
+# ==============================================================================
+
+def fetch_single_linkedin_post(post_url: str, force_accept: bool = False) -> Optional[Dict[str, Any]]:
+    """
+    Fetches a single LinkedIn feed post (e.g. https://www.linkedin.com/feed/update/urn:li:activity:...,
+    https://www.linkedin.com/posts/..., or https://lnkd.in/...)
+    using public guest HTML / meta tags (with optional li_at cookie if configured),
+    decodes the exact Snowflake timestamp, and evaluates Manual QA criteria.
+    """
+    import database
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
+        'Accept-Language': 'pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+    }
+
+    resolved_url = (post_url or "").strip()
+    urn = parsers.extract_linkedin_activity_urn(resolved_url)
+    if not urn and resolved_url.startswith("http"):
+        # Expand short links such as https://lnkd.in/p/...
+        try:
+            r_exp = requests.get(resolved_url, headers=headers, allow_redirects=True, timeout=10)
+            if r_exp.url:
+                resolved_url = r_exp.url
+                urn = parsers.extract_linkedin_activity_urn(resolved_url)
+        except Exception as e_exp:
+            logger.warning(f"Failed to expand short URL {post_url}: {e_exp}")
+
+    if not urn:
+        return None
+
+    act_id = urn.split(":")[-1]
+    canonical_url = (
+        resolved_url.split("?")[0]
+        if "linkedin.com/posts/" in resolved_url
+        else f"https://www.linkedin.com/feed/update/{urn}/"
+    )
+    pub_dt_str, hours_ago = parsers.decode_linkedin_activity_timestamp(urn)
+
+    li_at = database.get_setting('linkedin_cookie_li_at', '').strip()
+
+    post_text = ""
+    author_name = ""
+    author_headline = ""
+    ext_links = []
+
+    candidate_urls = []
+    if "linkedin.com/posts/" in resolved_url:
+        candidate_urls.append(resolved_url.split("?")[0])
+    candidate_urls.extend([
+        f"https://www.linkedin.com/feed/update/{urn}/",
+        f"https://www.linkedin.com/feed/update/urn:li:share:{act_id}/",
+        f"https://www.linkedin.com/feed/update/urn:li:ugcPost:{act_id}/",
+    ])
+    # Deduplicate preserving order
+    candidate_urls = list(dict.fromkeys(candidate_urls))
+
+    for target_url in candidate_urls:
+        try:
+            # Try guest HTML (which exposes og:description, og:title, and article text without redirect loops)
+            r = requests.get(target_url, headers=headers, timeout=10)
+            r.encoding = 'utf-8'
+            if r.status_code == 200 and r.text and '/signup/' not in (r.url or ''):
+                soup = BeautifulSoup(r.text, 'html.parser')
+
+                # Extract post text from article commentary or og:description
+                commentary = soup.find('p', attrs={'data-test-id': 'main-feed-activity-card__commentary'}) or soup.find(class_=lambda c: c and 'attributed-text-segment-list__content' in str(c))
+                if commentary:
+                    post_text = commentary.get_text(separator='\n', strip=True)
+                    for a in commentary.find_all('a', href=True):
+                        ext_links.append(a['href'])
+
+                if not post_text:
+                    og_desc = soup.find('meta', property='og:description') or soup.find('meta', attrs={'name': 'description'})
+                    if og_desc and og_desc.get('content'):
+                        post_text = og_desc['content'].strip()
+
+                # Extract author name & headline
+                actor_name_el = soup.find('a', class_=lambda c: c and ('actor-name' in str(c) or 'main-feed-activity-card__entity-lockup' in str(c)))
+                if actor_name_el:
+                    author_name = actor_name_el.get_text(strip=True)
+
+                if not author_name:
+                    og_title = soup.find('meta', property='og:title')
+                    if og_title and og_title.get('content'):
+                        raw_og_t = og_title['content'].strip()
+                        # Format is often: "Author Name on LinkedIn: ..." or "Title | Author Name | komentarze"
+                        m_auth = re.match(r'^([^|:•]{2,50}?)\s+(?:on\s+LinkedIn|na\s+LinkedIn|w\s+publikacji)', raw_og_t, flags=re.I)
+                        if m_auth:
+                            author_name = m_auth.group(1).strip()
+                        elif '|' in raw_og_t:
+                            parts = [p.strip() for p in raw_og_t.split('|') if p.strip()]
+                            if len(parts) >= 2 and 'linkedin' not in parts[1].lower() and 'komentarz' not in parts[1].lower():
+                                author_name = parts[1][:60]
+
+                headline_el = soup.find(class_=lambda c: c and ('actor-description' in str(c) or 'entity-lockup__subtitle' in str(c)))
+                if headline_el:
+                    author_headline = headline_el.get_text(strip=True)
+
+                # Check JSON-LD DiscussionForumPosting / SocialMediaPosting if present
+                for s in soup.find_all('script', type='application/ld+json'):
+                    if s.string:
+                        try:
+                            ld = json.loads(s.string)
+                            if isinstance(ld, dict):
+                                if not post_text and (ld.get('articleBody') or ld.get('text')):
+                                    post_text = str(ld.get('articleBody') or ld.get('text')).strip()
+                                author_obj = ld.get('author')
+                                if isinstance(author_obj, dict) and not author_name:
+                                    author_name = (author_obj.get('name') or '').strip()
+                        except Exception:
+                            pass
+                if post_text:
+                    canonical_url = target_url
+                    break
+        except Exception as e:
+            logger.warning(f"Guest fetch for LinkedIn post {target_url} failed: {e}")
+
+    # Fallback to Playwright with full synced LinkedIn session cookies if guest page was behind authwall
+    if not post_text and li_at and database.get_setting('linkedin_cookie_expired_flag', 'false') != 'true':
+        try:
+            ua, cookies = _get_linkedin_playwright_session(li_at)
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True, args=['--disable-blink-features=AutomationControlled', '--no-sandbox'])
+                try:
+                    ctx = browser.new_context(
+                        user_agent=ua,
+                        viewport={"width": 1280, "height": 900}
+                    )
+                    ctx.add_cookies(cookies)
+                    pg = ctx.new_page()
+                    pg.goto(canonical_url, wait_until="domcontentloaded", timeout=15000)
+                    pg.wait_for_timeout(2000)
+                    soup = BeautifulSoup(pg.content(), 'html.parser')
+                    body_node = (
+                        soup.find('div', class_=lambda c: c and ('update-components-text' in str(c) or 'feed-shared-update-v2__description' in str(c)))
+                        or soup.find('article')
+                    )
+                    if body_node:
+                        post_text = body_node.get_text(separator='\n', strip=True)
+                    actor_el = soup.find('span', class_=lambda c: c and 'update-components-actor__title' in str(c))
+                    if actor_el:
+                        author_name = actor_el.get_text(strip=True)[:60]
+                    sub_el = soup.find('span', class_=lambda c: c and 'update-components-actor__description' in str(c))
+                    if sub_el:
+                        author_headline = sub_el.get_text(strip=True)[:120]
+                finally:
+                    browser.close()
+        except Exception as e_pw:
+            logger.warning(f"Playwright fetch for LinkedIn post {canonical_url} failed: {e_pw}")
+
+    if not post_text and not force_accept:
+        return None
+
+    eval_res = parsers.evaluate_linkedin_recruiter_post(
+        post_text=post_text or "Manual LinkedIn Recruiter Post",
+        author_name=author_name,
+        author_headline=author_headline,
+        url=canonical_url,
+        external_links=ext_links
+    )
+
+    if not eval_res.get('accepted') and not force_accept:
+        return {
+            "accepted": False,
+            "reject_reason": eval_res.get("reject_reason", "Filtered"),
+            "activity_urn": urn,
+            "url": canonical_url,
+            "published_at": pub_dt_str or ""
+        }
+
+    return {
+        "accepted": True,
+        "activity_urn": urn,
+        "url": canonical_url,
+        "author_name": author_name or "LinkedIn Recruiter",
+        "author_headline": author_headline or "",
+        "company_inferred": eval_res.get("company_inferred") or "",
+        "post_text": post_text or "(Post content requires LinkedIn sign-in — click Open Post to view on LinkedIn)",
+        "extracted_role": eval_res.get("extracted_role") or "Manual QA / Tester",
+        "city": eval_res.get("city") or "Remote",
+        "pay": eval_res.get("pay") or "Not given",
+        "contract_type": eval_res.get("contract_type") or "B2B / UoP",
+        "tech_stack": eval_res.get("tech_stack") or "",
+        "external_job_url": eval_res.get("external_job_url") or "",
+        "published_at": pub_dt_str or datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        "hours_ago": hours_ago
+    }
+
+
+def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
+    """
+    Scans LinkedIn Feed / Content Search for Recruiter posts about Manual QA / Tester roles
+    published within the last `hours` (default 24h, with exact Snowflake URN timestamp verification).
+    Combines authenticated LinkedIn Content Search (if li_at cookie is valid) + public search discovery.
+    """
+    import database
+    from urllib.parse import quote_plus
+
+    if not _POSTS_SCRAPER_LOCK.acquire(blocking=False):
+        return {"posts": [], "metrics": dict(METRICS), "already_running": True}
+
+    try:
+        reset_metrics()
+        AUDIT_LOG.clear()
+        load_known_db_fingerprints()
+
+        SCRAPER_STATE["is_running"] = True
+        SCRAPER_STATE["portal"] = "LI_POSTS"
+        SCRAPER_STATE["deep"] = False
+        SCRAPER_STATE["current_portal"] = "LI Recruiter Posts"
+        SCRAPER_STATE["current_job"] = f"Scanning LinkedIn Recruiter Posts (last {hours}h)..."
+        SCRAPER_STATE["current_status"] = "Starting LinkedIn Posts scan..."
+        SCRAPER_STATE["portal_index"] = 1
+        SCRAPER_STATE["total_portals"] = 2
+        SCRAPER_STATE["start_time"] = time.time()
+
+        li_at = database.get_setting('linkedin_cookie_li_at', '').strip()
+        cookie_expired = bool(li_at and database.get_setting('linkedin_cookie_expired_flag', 'false') == 'true')
+        valid_cookie = bool(li_at) and not cookie_expired
+
+        matched_posts = []
+        seen_urns = set()
+
+        date_filter = '"past-24h"' if hours <= 24 else '"past-week"'
+        content_queries = [
+            f'https://www.linkedin.com/search/results/content/?keywords={quote_plus("\"tester manualny\" OR \"testera manualnego\" OR \"manual tester\"")}&datePosted={quote_plus(date_filter)}&sortBy=%22date_posted%22',
+            f'https://www.linkedin.com/search/results/content/?keywords={quote_plus("\"manual qa\" OR \"qa manual\" OR \"testy manualne\"")}&datePosted={quote_plus(date_filter)}&sortBy=%22date_posted%22',
+            f'https://www.linkedin.com/search/results/content/?keywords={quote_plus("(\"tester oprogramowania\" OR \"testera oprogramowania\" OR \"qa engineer\") AND (\"szukam\" OR \"szukamy\" OR \"rekrutacja\" OR \"hiring\" OR \"b2b\")")}&datePosted={quote_plus(date_filter)}&sortBy=%22date_posted%22',
+            f'https://www.linkedin.com/search/results/content/?keywords={quote_plus("(\"tester\" OR \"qa\") AND (\"gdańsk\" OR \"gdynia\" OR \"trójmiasto\" OR \"zdalnie\") AND (\"szukam\" OR \"szukamy\" OR \"rekrutacja\" OR \"widełki\")")}&datePosted={quote_plus(date_filter)}&sortBy=%22date_posted%22',
+        ]
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=[
+                    '--disable-blink-features=AutomationControlled',
+                    '--no-sandbox',
+                    '--disable-infobars',
+                    '--disable-dev-shm-usage',
+                ]
+            )
+            try:
+                # 1. Authenticated LinkedIn Content Search (if li_at cookie is configured and not flagged expired)
+                if valid_cookie:
+                    logger.info(f"Scanning LinkedIn Content Search with synced Brave session (last {hours}h)...")
+                    ua, cookies = _get_linkedin_playwright_session(li_at)
+                    ctx = browser.new_context(
+                        user_agent=ua,
+                        viewport={"width": 1280, "height": 900}
+                    )
+                    ctx.add_cookies(cookies)
+                    page = ctx.new_page()
+                    try:
+                        for q_idx, q_url in enumerate(content_queries):
+                            update_progress("LI Posts", f"Content query {q_idx + 1}/{len(content_queries)}", "Scanning LinkedIn Feed...")
+                            try:
+                                page.goto(q_url, wait_until="domcontentloaded", timeout=15000)
+                                page.wait_for_timeout(2000)
+                                cur_u = (page.url or "").lower()
+                                if any(x in cur_u for x in ['/login', '/authwall', '/signup', '/checkpoint']):
+                                    logger.warning(f"LinkedIn Content Search redirected to {cur_u} — marking li_at as expired.")
+                                    valid_cookie = False
+                                    cookie_expired = True
+                                    database.set_setting('linkedin_cookie_expired_flag', 'true')
+                                    break
+                                database.set_setting('linkedin_cookie_expired_flag', 'false')
+                                dismiss_cookie_consent(page)
+
+                                # Scroll to load recent posts
+                                for _ in range(3):
+                                    page.mouse.wheel(0, 1800)
+                                    page.wait_for_timeout(700)
+
+                                # Click "…więcej" / "…more" buttons to expand post text
+                                try:
+                                    more_btns = page.locator('button.feed-shared-inline-show-more-text__see-more-less-toggle, button:has-text("…więcej"), button:has-text("…more")')
+                                    cnt = min(more_btns.count(), 15)
+                                    for i in range(cnt):
+                                        try:
+                                            more_btns.nth(i).click(timeout=500)
+                                        except Exception:
+                                            pass
+                                except Exception:
+                                    pass
+
+                                soup = BeautifulSoup(page.content(), 'html.parser')
+                                # Find post containers carrying data-urn="urn:li:activity:..."
+                                post_nodes = soup.find_all(attrs={"data-urn": lambda u: u and ('urn:li:activity:' in str(u) or 'urn:li:ugcPost:' in str(u))})
+                                if not post_nodes:
+                                    post_nodes = soup.find_all('div', class_=lambda c: c and ('feed-shared-update-v2' in str(c) or 'reusable-search__result-container' in str(c)))
+
+                                for node in post_nodes:
+                                    raw_urn = node.get('data-urn', '') or str(node)
+                                    urn = parsers.extract_linkedin_activity_urn(raw_urn)
+                                    if not urn or urn in seen_urns:
+                                        continue
+                                    seen_urns.add(urn)
+
+                                    pub_dt_str, hours_ago = parsers.decode_linkedin_activity_timestamp(urn)
+                                    if hours_ago is not None and hours_ago > (hours + 6):
+                                        # Skip posts older than requested window (+6h grace buffer)
+                                        continue
+
+                                    text_el = (
+                                        node.find('div', class_=lambda c: c and ('update-components-text' in str(c) or 'feed-shared-update-v2__description' in str(c) or 'feed-shared-text' in str(c)))
+                                        or node
+                                    )
+                                    post_text = text_el.get_text(separator='\n', strip=True) if text_el else ""
+
+                                    actor_el = node.find('span', class_=lambda c: c and ('update-components-actor__title' in str(c) or 'entity-result__title-text' in str(c)))
+                                    author_name = actor_el.get_text(strip=True)[:60] if actor_el else "LinkedIn Recruiter"
+
+                                    sub_el = node.find('span', class_=lambda c: c and ('update-components-actor__description' in str(c) or 'entity-result__primary-subtitle' in str(c)))
+                                    author_headline = sub_el.get_text(strip=True)[:120] if sub_el else ""
+
+                                    ext_links = [a['href'] for a in node.find_all('a', href=True) if a.get('href')]
+
+                                    record_scanned("LI Posts", f"{author_name}: {post_text[:45]}...")
+                                    canonical_url = f"https://www.linkedin.com/feed/update/{urn}/"
+
+                                    eval_res = parsers.evaluate_linkedin_recruiter_post(
+                                        post_text=post_text,
+                                        author_name=author_name,
+                                        author_headline=author_headline,
+                                        url=canonical_url,
+                                        external_links=ext_links
+                                    )
+                                    if not eval_res.get('accepted'):
+                                        reason = eval_res.get('reject_reason', 'Other')
+                                        if 'Automation' in reason:
+                                            record_rejected_automation("LI Posts", f"{author_name} ({urn[-6:]})")
+                                        else:
+                                            record_rejected_other("LI Posts", f"{author_name} ({urn[-6:]})", reason)
+                                        continue
+
+                                    matched_posts.append({
+                                        "activity_urn": urn,
+                                        "url": canonical_url,
+                                        "author_name": author_name,
+                                        "author_headline": author_headline,
+                                        "company_inferred": eval_res.get("company_inferred") or "",
+                                        "post_text": post_text[:4000],
+                                        "extracted_role": eval_res.get("extracted_role") or "Manual QA / Tester",
+                                        "city": eval_res.get("city") or "Remote",
+                                        "pay": eval_res.get("pay") or "Not given",
+                                        "contract_type": eval_res.get("contract_type") or "B2B / UoP",
+                                        "tech_stack": eval_res.get("tech_stack") or "",
+                                        "external_job_url": eval_res.get("external_job_url") or "",
+                                        "published_at": pub_dt_str or datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                                    })
+                                    record_accepted("LI Posts", f"{eval_res.get('extracted_role')} @ {author_name}")
+                            except Exception as e_q:
+                                logger.warning(f"Error on LinkedIn content query {q_idx + 1}: {e_q}")
+                    finally:
+                        page.close()
+                        ctx.close()
+
+                # 2. Public Search Discovery Fallback / Supplement (works even without li_at cookie)
+                from urllib.parse import unquote
+                SCRAPER_STATE["portal_index"] = 2
+                update_progress("LI Posts", "Public Post Discovery...", "Checking indexed LinkedIn activity posts...")
+                pub_queries = [
+                    'site:linkedin.com/posts "testera manualnego"',
+                    'site:linkedin.com/posts "tester manualny" szukamy OR szukam',
+                    'site:linkedin.com/posts "tester manualny" b2b OR zdalnie',
+                    'site:linkedin.com/posts "manual tester" poland OR zdalnie OR b2b',
+                    'site:linkedin.com/posts "manual qa" szukam OR szukamy OR b2b',
+                    'site:linkedin.com/posts "tester oprogramowania" szukamy OR rekrutacja',
+                    'site:linkedin.com/feed/update/urn:li:activity "testera manualnego" OR "tester manualny"',
+                ]
+                discovered_urls = []
+                pub_ctx = browser.new_context(
+                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+                    viewport={"width": 1280, "height": 900}
+                )
+                pub_page = pub_ctx.new_page()
+                try:
+                    for pq_idx, pq in enumerate(pub_queries):
+                        update_progress("LI Posts", f"Public query {pq_idx + 1}/{len(pub_queries)}", "Scanning indexed LinkedIn posts...")
+                        try:
+                            search_url = f"https://pl.search.yahoo.com/search?p={quote_plus(pq)}"
+                            pub_page.goto(search_url, wait_until="domcontentloaded", timeout=10000)
+                            soup_pub = BeautifulSoup(pub_page.content(), 'html.parser')
+                            for a in soup_pub.find_all('a', href=True):
+                                href = unquote(a['href'])
+                                urn = parsers.extract_linkedin_activity_urn(href)
+                                if urn and urn not in seen_urns:
+                                    seen_urns.add(urn)
+                                    pub_dt_str, hours_ago = parsers.decode_linkedin_activity_timestamp(urn)
+                                    if hours_ago is None or hours_ago <= (hours + 12):
+                                        direct_url = href.split('?')[0] if 'linkedin.com/posts/' in href else f"https://www.linkedin.com/feed/update/{urn}/"
+                                        discovered_urls.append((urn, direct_url))
+                        except Exception as e_pub:
+                            logger.debug(f"Public post search fallback warning: {e_pub}")
+                finally:
+                    pub_page.close()
+                    pub_ctx.close()
+
+                for urn, p_url in discovered_urls[:25]:
+                    record_scanned("LI Posts", p_url)
+                    res = fetch_single_linkedin_post(p_url, force_accept=False)
+                    if res and res.get('accepted'):
+                        matched_posts.append(res)
+                        record_accepted("LI Posts", f"{res.get('extracted_role')} @ {res.get('author_name')}")
+                    elif res:
+                        reason = res.get('reject_reason', 'Other')
+                        if 'Automation' in reason:
+                            record_rejected_automation("LI Posts", urn)
+                        else:
+                            record_rejected_other("LI Posts", urn, reason)
+            finally:
+                browser.close()
+
+        SCRAPER_STATE["current_status"] = "Scan complete"
+        return {
+            "posts": matched_posts,
+            "metrics": dict(METRICS),
+            "cookie_used": valid_cookie,
+            "cookie_expired": cookie_expired
+        }
+    finally:
+        SCRAPER_STATE["is_running"] = False
+        _POSTS_SCRAPER_LOCK.release()
+
+
+def scrape_pracapl(browser, deep=False):
+    """Scrapes Praca.pl IT / Software Testing job listings using fast HTTP requests + detail inspection."""
+    logger.info("Scraping Praca.pl...")
+    update_progress("Praca.pl", "", "Scanning Praca.pl IT / Tester listings...")
+    jobs = []
+    seen_urls = set()
+
+    search_urls = [
+        "https://www.praca.pl/s-tester-oprogramowania.html?p=Tester+oprogramowania",
+        "https://www.praca.pl/s-tester.html",
+        "https://www.praca.pl/s-qa.html",
+    ]
+    if deep:
+        search_urls.extend([
+            "https://www.praca.pl/s-tester,manualny.html",
+            "https://www.praca.pl/s-qa,tester.html",
+            "https://www.praca.pl/s-analityk,testow.html",
+        ])
+
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept-Language': 'pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7',
+    }
+    session = requests.Session()
+
+    for q_url in search_urls:
+        try:
+            r = session.get(q_url, headers=headers, timeout=12)
+            if r.status_code != 200:
+                continue
+            soup = BeautifulSoup(r.text, 'html.parser')
+            title_links = soup.select('a.listing-v2__title, a.listing__title')
+            for a in title_links:
+                title = a.get_text(strip=True)
+                raw_href = (a.get('href') or '').strip()
+                if not title or not raw_href:
+                    continue
+                full_url = raw_href if raw_href.startswith('http') else f"https://www.praca.pl{raw_href}"
+                clean_u = parsers.clean_url(full_url) or full_url
+                if clean_u in seen_urls:
+                    continue
+                seen_urls.add(clean_u)
+
+                record_scanned("Praca.pl", title)
+                if is_known_url_in_db(clean_u):
+                    record_known_duplicate("Praca.pl", title)
+                    continue
+
+                if not parsers.is_title_valid(title):
+                    if parsers.is_automation_title(title):
+                        record_rejected_automation("Praca.pl", title)
+                    else:
+                        record_rejected_other("Praca.pl", title, "Title")
+                    continue
+
+                card = a.find_parent('li') or a.find_parent('div', class_=re.compile('item|offer|card'))
+                card_text = card.get_text(" ", strip=True) if card else title
+                emp_el = card.select_one('[class*="employer"]') if card else None
+                loc_el = card.select_one('[class*="location"], [class*="region"], [class*="city"]') if card else None
+                sal_el = card.select_one('[class*="salary"]') if card else None
+
+                company = emp_el.get_text(strip=True) if emp_el else "Unknown Company"
+                loc_str = loc_el.get_text(" ", strip=True) if loc_el else card_text
+                is_remote = bool(re.search(r'(?i)\b(remote|zdaln\w*|praca\s+zdalna|home\s*office)\b', f"{title} {loc_str} {card_text}"))
+                valid_loc, extracted_city = company_scrapers.is_job_location_accepted(f"{loc_str} {card_text}", is_remote)
+                if not valid_loc:
+                    record_rejected_other("Praca.pl", title, "Location")
+                    continue
+
+                # Fetch offer detail page to check Must-Have vs Nice-to-Have automation
+                desc_text = ""
+                try:
+                    dr = session.get(clean_u, headers=headers, timeout=10)
+                    if dr.status_code == 200:
+                        dsoup = BeautifulSoup(dr.text, 'html.parser')
+                        main_offer = dsoup.select_one('.app-offer__main, .offer-section, article, main') or dsoup
+                        desc_text = main_offer.get_text(separator='\n', strip=True)
+                except Exception:
+                    pass
+
+                if desc_text and parsers.is_automation_in_must_have_description(desc_text):
+                    record_rejected_automation("Praca.pl", title)
+                    continue
+
+                pay = "Not given"
+                if sal_el:
+                    pay = parsers.clean_pay(sal_el.get_text(strip=True))
+
+                city_final = extracted_city or ("Remote" if is_remote else "Gdańsk")
+                pub_date = datetime.now().strftime("%Y-%m-%d")
+                stack_tags = ", ".join(parsers.extract_tech_stack(f"{title}\n{desc_text[:4000]}", max_tags=9))
+                jobs.append({
+                    'title': title,
+                    'company': company,
+                    'url': clean_u,
+                    'source': 'Praca.pl',
+                    'city': city_final,
+                    'pay': pay,
+                    'published_at': pub_date,
+                    'tech_stack': stack_tags,
+                    'description_snapshot': desc_text[:6000] if desc_text else ''
+                })
+                record_accepted("Praca.pl", title)
+                logger.info(f"  ACCEPTED (Praca.pl): {title} @ {company} | {city_final} | {pay}")
+        except Exception as e:
+            logger.error(f"Error scraping Praca.pl ({q_url}): {e}")
+
+    return jobs
+
+
 def run_scraper(portal="ALL", deep=False):
     global SCRAPER_STATE, AUDIT_LOG
-    reset_metrics()
-    AUDIT_LOG.clear()
-    
-    tasks = []
-    p_upper = portal.upper()
-    if p_upper in ["ALL", "JJIT"]:
-        tasks.append(("JJIT", scrape_jjit))
-    if p_upper in ["ALL", "NFJ"]:
-        tasks.append(("NFJ", scrape_nfj))
-    if p_upper in ["ALL", "PRACUJ"]:
-        tasks.append(("Pracuj", scrape_pracuj))
-    if p_upper in ["ALL", "PROTOCOL"]:
-        tasks.append(("Protocol", scrape_protocol))
-    if p_upper in ["ALL", "BULLDOG"]:
-        tasks.append(("Bulldog", scrape_bulldogjob))
-    if p_upper in ["ALL", "SOLID"]:
-        tasks.append(("Solid", scrape_solidjobs))
-    if p_upper in ["ALL", "4PROGRAMMERS", "4PROG"]:
-        tasks.append(("4programmers", scrape_4programmers))
-    if p_upper in ["ALL", "LINKEDIN"]:
-        tasks.append(("LinkedIn", scrape_linkedin))
-    if p_upper in ["ALL", "ROCKET", "ROCKETJOBS"]:
-        tasks.append(("RocketJobs", scrape_rocketjobs))
-    if p_upper in ["ALL", "QABOARD", "QA_BOARD"]:
-        tasks.append(("QABoard", scrape_qaboard))
-    if p_upper in ["ALL", "DIRECT", "COMPANIES"]:
-        tasks.append(("Direct", lambda browser, deep: company_scrapers.scrape_direct_companies(browser, deep)))
+    if not _SCRAPER_LOCK.acquire(blocking=False):
+        logger.warning(f"Scan requested for {portal} while another scan is already running; skipping.")
+        return {
+            "jobs": [],
+            "metrics": dict(METRICS),
+            "audit_log": list(AUDIT_LOG),
+            "already_running": True
+        }
 
-    SCRAPER_STATE["is_running"] = True
-    SCRAPER_STATE["portal"] = portal
-    SCRAPER_STATE["deep"] = deep
-    SCRAPER_STATE["current_portal"] = tasks[0][0] if tasks else portal
-    SCRAPER_STATE["current_job"] = "Connecting to portals..."
-    SCRAPER_STATE["current_status"] = "Starting scan..."
-    SCRAPER_STATE["portal_index"] = 0
-    SCRAPER_STATE["total_portals"] = len(tasks)
-    SCRAPER_STATE["start_time"] = time.time()
-    
-    all_raw_jobs = []
-    
-    # headless=True with stealth flags prevents unwanted desktop windows and hangs
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
-                '--disable-blink-features=AutomationControlled',
-                '--no-sandbox',
-                '--disable-infobars',
-                '--disable-dev-shm-usage',
-            ]
-        )
+    try:
+        reset_metrics()
+        AUDIT_LOG.clear()
+        load_known_db_fingerprints()
         
-        for idx, (p_name, scraper_func) in enumerate(tasks):
-            SCRAPER_STATE["portal_index"] = idx + 1
-            SCRAPER_STATE["current_portal"] = p_name
-            SCRAPER_STATE["current_job"] = f"Connecting to {p_name}..."
-            SCRAPER_STATE["current_status"] = f"Scanning {p_name}..."
+        tasks = []
+        p_upper = portal.upper()
+        if p_upper in ["ALL", "JJIT"]:
+            tasks.append(("JJIT", scrape_jjit))
+        if p_upper in ["ALL", "NFJ"]:
+            tasks.append(("NFJ", scrape_nfj))
+        if p_upper in ["ALL", "PRACUJ"]:
+            tasks.append(("Pracuj", scrape_pracuj))
+        if p_upper in ["ALL", "PROTOCOL"]:
+            tasks.append(("Protocol", scrape_protocol))
+        if p_upper in ["ALL", "BULLDOG"]:
+            tasks.append(("Bulldog", scrape_bulldogjob))
+        if p_upper in ["ALL", "SOLID"]:
+            tasks.append(("Solid", scrape_solidjobs))
+        if p_upper in ["ALL", "4PROGRAMMERS", "4PROG"]:
+            tasks.append(("4programmers", scrape_4programmers))
+        if p_upper in ["ALL", "LINKEDIN"]:
+            tasks.append(("LinkedIn", scrape_linkedin))
+        if p_upper in ["ALL", "ROCKET", "ROCKETJOBS"]:
+            tasks.append(("RocketJobs", scrape_rocketjobs))
+        if p_upper in ["ALL", "QABOARD", "QA_BOARD"]:
+            tasks.append(("QABoard", scrape_qaboard))
+        if p_upper in ["ALL", "PRACAPL", "PRACA.PL"]:
+            tasks.append(("Praca.pl", scrape_pracapl))
+        if p_upper in ["ALL", "DIRECT", "COMPANIES"]:
+            tasks.append(("Direct", lambda browser, deep: company_scrapers.scrape_direct_companies(browser, deep)))
+
+        SCRAPER_STATE["is_running"] = True
+        SCRAPER_STATE["portal"] = portal
+        SCRAPER_STATE["deep"] = deep
+        SCRAPER_STATE["current_portal"] = tasks[0][0] if tasks else portal
+        SCRAPER_STATE["current_job"] = "Connecting to portals..."
+        SCRAPER_STATE["current_status"] = "Starting scan..."
+        SCRAPER_STATE["portal_index"] = 0
+        SCRAPER_STATE["total_portals"] = len(tasks)
+        SCRAPER_STATE["start_time"] = time.time()
+        
+        all_raw_jobs = []
+        
+        # headless=True with stealth flags prevents unwanted desktop windows and hangs
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=[
+                    '--disable-blink-features=AutomationControlled',
+                    '--no-sandbox',
+                    '--disable-infobars',
+                    '--disable-dev-shm-usage',
+                ]
+            )
             try:
-                all_raw_jobs.extend(scraper_func(browser, deep))
-            except Exception as e:
-                logger.error(f"Error scraping {p_name}: {e}")
+                for idx, (p_name, scraper_func) in enumerate(tasks):
+                    SCRAPER_STATE["portal_index"] = idx + 1
+                    SCRAPER_STATE["current_portal"] = p_name
+                    SCRAPER_STATE["current_job"] = f"Connecting to {p_name}..."
+                    SCRAPER_STATE["current_status"] = f"Scanning {p_name}..."
+                    try:
+                        all_raw_jobs.extend(scraper_func(browser, deep))
+                    except Exception as e:
+                        logger.error(f"Error scraping {p_name}: {e}")
+            finally:
+                browser.close()
             
-        browser.close()
+        SCRAPER_STATE["portal_index"] = len(tasks)
+        SCRAPER_STATE["current_portal"] = "ALL" if portal.upper() == "ALL" else portal
+        SCRAPER_STATE["current_job"] = "Deduplicating offers..."
+        SCRAPER_STATE["current_status"] = "Deduplicating & finalizing..."
         
-    SCRAPER_STATE["portal_index"] = len(tasks)
-    SCRAPER_STATE["current_portal"] = "ALL" if portal.upper() == "ALL" else portal
-    SCRAPER_STATE["current_job"] = "Deduplicating offers..."
-    SCRAPER_STATE["current_status"] = "Deduplicating & finalizing..."
-    
-    initial_count = len(all_raw_jobs)
-    deduplicated = parsers.deduplicate_jobs(all_raw_jobs)
-    dedup_diff = initial_count - len(deduplicated)
-    METRICS["duplicates"] += dedup_diff
-    SCRAPER_STATE["duplicates"] += dedup_diff
-    SCRAPER_STATE["is_running"] = False
-    SCRAPER_STATE["current_status"] = "Scan complete"
-    
-    # Build lookup maps for extra fields
-    extra_map = {job['url']: job for job in all_raw_jobs}
-    
-    final_jobs = []
-    for job in deduplicated:
-        raw = extra_map.get(job['url'], {})
-        final_jobs.append({
-            'title': job['title'],
-            'url': job['url'],
-            'company': raw.get('company') or job.get('company', ''),
-            'source': raw.get('source', 'Unknown'),
-            'city': raw.get('city', ''),
-            'pay': raw.get('pay') or 'Not given',
-            'published_at': raw.get('published_at', ''),
-            'contract_type': raw.get('contract_type') or job.get('contract_type', ''),
-            'tech_stack': raw.get('tech_stack') or job.get('tech_stack', '')
-        })
-    
-    logger.info(f"FINAL: {len(final_jobs)} unique valid jobs from {len(all_raw_jobs)} raw matches")
-    return {
-        "jobs": final_jobs,
-        "metrics": dict(METRICS),
-        "audit_log": list(AUDIT_LOG)
-    }
+        initial_count = len(all_raw_jobs)
+        deduplicated = parsers.deduplicate_jobs(all_raw_jobs)
+        dedup_diff = initial_count - len(deduplicated)
+        METRICS["duplicates"] += dedup_diff
+        SCRAPER_STATE["duplicates"] += dedup_diff
+        SCRAPER_STATE["current_status"] = "Scan complete"
+        
+        final_jobs = []
+        for job in deduplicated:
+            final_jobs.append({
+                'title': job.get('title', ''),
+                'url': job.get('url', ''),
+                'company': job.get('company', ''),
+                'source': job.get('source', 'Unknown'),
+                'city': job.get('city', ''),
+                'pay': job.get('pay') or 'Not given',
+                'published_at': job.get('published_at', ''),
+                'contract_type': job.get('contract_type', ''),
+                'tech_stack': job.get('tech_stack', ''),
+                'description_snapshot': job.get('description_snapshot', '')
+            })
+        
+        logger.info(f"FINAL: {len(final_jobs)} unique valid jobs from {len(all_raw_jobs)} raw matches")
+        return {
+            "jobs": final_jobs,
+            "metrics": dict(METRICS),
+            "audit_log": list(AUDIT_LOG)
+        }
+    finally:
+        SCRAPER_STATE["is_running"] = False
+        _SCRAPER_LOCK.release()
 
 if __name__ == "__main__":
     jobs = run_scraper("ALL")

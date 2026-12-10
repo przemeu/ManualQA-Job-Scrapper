@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Job Fetcher — LinkedIn Cookie Sync",
+  "version": "1.0.0",
+  "description": "Automatycznie synchronizuje ciasteczko LinkedIn (li_at) z Brave do lokalnej aplikacji Job Fetcher (127.0.0.1:8000).",
+  "permissions": [
+    "cookies",
+    "alarms",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://*.linkedin.com/*",
+    "http://127.0.0.1:8000/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Job Fetcher — LI Cookie Sync"
+  }
+}

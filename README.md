@@ -1,92 +1,276 @@
-# Manual QA Job Hunter & Application Tracker
+# Job Fetcher — Manual QA Job Hunter & Application Tracker
 
-An automated job scraping, filtering, and application management dashboard tailored for **Manual QA / QA Engineers** in Poland (Remote & Tricity / Trójmiasto).
+An automated **job scraping, filtering, and application management dashboard** built for **Manual QA / QA Engineers** looking for work in Poland — remote or in the Tricity area (Gdańsk, Gdynia, Sopot).
+
+The app combines three things in one local web UI:
+
+1. **Multi-portal job aggregator** — collects QA offers from Polish and international job boards.
+2. **Manual-QA quality filter** — rejects automation/SDET-heavy roles, wrong locations, and duplicates.
+3. **Mini-CRM** — moves every offer through your recruitment pipeline, tracks notes, salaries, interviews, and market insights.
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.100%2B-009688?logo=fastapi)
 ![SQLite](https://img.shields.io/badge/SQLite-Database-003B57?logo=sqlite)
+![Playwright](https://img.shields.io/badge/Playwright-Chromium-2EAD33?logo=playwright)
 ![TailwindCSS](https://img.shields.io/badge/Tailwind-CSS-38B2AC?logo=tailwind-css)
 
 ---
 
-## Key Features
+## Features
 
-### 1. Multi-Portal Scraper
-Scrapes Polish and international tech job portals for QA opportunities:
-- **Pracuj.pl**
-- **NoFluffJobs (NFJ)**
-- **JustJoinIT (JJIT)**
-- **RocketJobs**
-- **BulldogJob**
-- **LinkedIn**
-- **TheProtocol**
-- **QABoard.pl**
+### Multi-portal scraper
 
-### 2. Intelligent Filtering & Quality Control
-- **Manual QA Focus**: Automatically weeds out developer/SDET automation-heavy listings while capturing genuine manual & exploratory QA roles.
-- **Location Filters**: Quick chips for **Remote** and **Tricity** (Gdańsk, Gdynia, Sopot).
-- **Duplicate Detection**: Filters out already seen and processed URLs across refresh cycles.
-- **Live Scraper Progress**: Real-time counter showing scanned, rejected, and added offers with a dismissible breakdown toast.
+| Source | Type |
+|---|---|
+| JustJoin.it (JJIT) | general job board |
+| NoFluffJobs (NFJ) | general job board |
+| Pracuj.pl | general job board |
+| TheProtocol.it | general job board |
+| BulldogJob | general job board |
+| Solid.jobs | general job board |
+| 4programmers.net | general job board |
+| RocketJobs | general job board |
+| Praca.pl | general job board |
+| LinkedIn | job offers + recruiter feed posts |
+| QABoard.pl | QA-specific board |
+| Company career pages / ATS | Sii, Astek, Capgemini, Jit Team, Britenet, BlueSoft, Scalo, Consdata, Connectis, Ailleron, Altkom, Billennium, Sentione and more |
 
-### 3. Salary & Contract Intelligence
-- **Contract Type Badges**: Detects and displays contract types (`B2B`, `UoP`, or `Both`).
-- **"Na rękę" (Net) Monthly Pay**: Automatically calculates and displays estimated take-home pay based on 2026 Polish tax/ZUS rules alongside gross ranges.
+- **Deep Search** mode for a more exhaustive scan.
+- **Portal health** view showing which sources are currently working.
+- **Live scan progress** with scanned / rejected / accepted counters, percentage, and ETA.
 
-### 4. Application Pipeline & Mini-CRM
-- **Stage Management**: Track progress for every job in `APPLIED` (`Applied` 🟣, `Recruiter Screen` 🔵, `Tech Interview` 🟡, `Offer` 🟢, `Rejected` 🔴).
-- **Application Notes & Salary Tracker**: Store recruiter notes, technical test tasks, asked salary, and upcoming interview dates.
-- **Tab Views**: Organized by `ALL`, `NEW`, `APPLIED`, `IGNORED`, and `WRONG OFFERS`.
-- **Manual Offer Addition**: Modal with Auto-Fetch details, URL duplicate check, and override popup.
+### Intelligent filtering
 
-### 5. Market & Salary Insights Dashboard
-- Live salary statistics: median and range benchmarks.
-- Salary transparency percentage.
-- Remote work distribution and top in-demand QA skills.
+- **Manual QA focus** — rejects developer, SDET, and automation-heavy titles/descriptions while keeping genuine manual and exploratory QA roles.
+- **Location filters** — remote offers and Tricity/Pomerania (Gdańsk, Gdynia, Sopot, Rumia, Reda, Tczew, etc.).
+- **Duplicate detection** — by URL, by company + title, and across portals.
+- **Configurable match score** based on positive and negative keywords.
+- **Automation audit log** (`scan_audit_report.json`) with reasons for rejected offers.
 
-### 6. Automation & Notifications
-- **Background Auto-Scan**: Configurable interval scanner (e.g., every 30 or 60 minutes).
-- **Desktop Toast Notifications**: Native Windows 10/11 alerts.
-- **Telegram Bot Alerts**: Instant push notifications to your phone whenever new matching offers appear.
+### Salary & contract intelligence
 
-### 7. CSV Export & Sorting
-- **1-Click Excel CSV Export**: UTF-8 BOM encoding with semicolon delimiters for Excel.
-- **Multi-Key Sorting**: Sort by Newest, Company (A-Z / Z-A), Highest Salary, or Title.
-- **Colored Portal Chips**: Top navigation chips styled to match portal colors.
+- Detects contract type: **B2B**, **UoP**, or both.
+- Parses monthly, daily (manday), and yearly salary ranges.
+- Estimates **net (“na rękę”) monthly pay** using configurable Polish tax/ZUS settings.
+- Contract-type badges and gross/net ranges in the offer cards.
+
+### Application pipeline & mini-CRM
+
+Stages: **To Apply → Applied → Recruiter Screen → Tech Interview → Offer → Rejected → Ghosted**.
+
+- Tabs: **NEW**, **ACCEPTED**, **IGNORED**, **WRONG**, **ALL**, **Recruiter Posts**.
+- **Swimlane/Kanban board** for accepted offers with drag & drop and resizable columns.
+- Recruiter notes, technical task details, expected salary, and interview date.
+- **Recruitment timeline** (`job_activity_log`) for stage changes and snapshots.
+- **Offline offer snapshots** — saves the description so the offer is still readable after it disappears from the portal.
+- **Manual offer addition** from a URL with auto-fetching metadata and duplicate checks.
+- **Ghosted detection** — stale applications are marked automatically after a configurable number of days.
+- Privacy helpers: **hide salaries**, **blur company names and positive-stage offers** (Alt+B).
+- Light/dark theme.
+
+### Market insights
+
+- Median salary and salary range benchmarks.
+- Percentage of offers with transparent pay.
+- Remote-work share.
+- Top in-demand QA skills.
+
+### Automation & notifications
+
+- **Background auto-scan** at a configurable interval (e.g. every 30/60 minutes).
+- Windows is kept awake while auto-scan is enabled (display sleep still allowed).
+- **Windows toast notifications** and optional **Telegram bot alerts**.
+- LinkedIn cookie-expiry warnings, with a helper extension for automatic `li_at` synchronization.
+
+### Export & UI
+
+- **CSV export** (UTF-8 BOM, semicolon-separated — Excel-friendly) for the current view.
+- Sorting by newest, company, salary, or title.
+- Colored source badges and portal chips.
 
 ---
 
-## Installation & Setup
+## Project structure
 
-### 1. Clone the Repository
-`ash
+```text
+Aplikowanie/
+├── app.py                     # FastAPI app, REST API, scheduler, insights, snapshots, CSV
+├── scraper.py                 # Portal scrapers and scan orchestration
+├── company_scrapers.py        # Direct company career pages and ATS boards
+├── parsers.py                 # Filtering, salary parsing, skills, match score, LinkedIn posts
+├── database.py                # SQLite schema, migrations, deduplication, pipeline, activity log
+├── notifier.py                # Desktop and Telegram notifications
+├── static/index.html          # Full frontend (Tailwind CDN + vanilla JS)
+├── extensions/
+│   └── linkedin-cookie-sync/  # Browser extension syncing LinkedIn li_at cookie
+├── requirements.txt
+├── Run_QA_Scraper.bat         # Windows launcher
+├── jobs.db                    # Local database (not committed)
+├── scraper.log                # Runtime log (not committed)
+├── scan_audit_report.json     # Last scan audit (not committed)
+├── debug_*.py                 # Ad-hoc debugging scripts
+└── scratch/                   # Experimental UI/scraper test scripts
+```
+
+---
+
+## How it works
+
+1. A scan is started manually (`Scan`, `Deep Search`, or a single portal) or by the background scheduler.
+2. `scraper.run_scraper()` opens the portals with Playwright (headless Chromium) and/or uses HTTP requests.
+3. Each raw offer passes through filters in `parsers.py`:
+   - title must look like a QA role,
+   - automation/SDET roles are rejected,
+   - location must be remote or Pomerania/Tricity,
+   - URLs and company+title pairs already in the database are skipped.
+4. Offers are normalized: company, title, salary, contract type, publication date, city, and tech stack.
+5. Cross-portal deduplication runs before insertion into SQLite.
+6. New offers land in the **NEW** tab and trigger desktop/Telegram notifications.
+7. You move offers through the recruitment stages; every change is logged in the timeline.
+8. Optional: scan **LinkedIn recruiter posts** from the last 24 hours, evaluate whether they are Manual QA roles, and promote a post into a regular job offer.
+
+---
+
+## Requirements
+
+- **Python 3.10+**
+- Windows 10/11 for desktop toast notifications (the rest also works on other systems)
+- Internet access — Tailwind CSS and Lucide icons are loaded from a CDN
+- Chromium installed for Playwright
+
+---
+
+## Installation
+
+### 1. Clone the repository
+
+```bash
 git clone https://github.com/przemeu/ManualQA-Job-Scrapper.git
 cd ManualQA-Job-Scrapper
-`
+```
 
-### 2. Install Dependencies
-`ash
+### 2. Create a virtual environment (recommended)
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate
+```
+
+### 3. Install dependencies
+
+```bash
 pip install -r requirements.txt
-`
+python -m playwright install chromium
+```
 
-### 3. Run the Application
-You can run it directly:
-`ash
+### 4. Run the app
+
+```bash
 python app.py
-`
-Or use the Windows launcher batch file:
-`cmd
-Run_QA_Scraper.bat
-`
+```
 
-Open your browser and navigate to:
-`
+Or double-click / run:
+
+```bat
+Run_QA_Scraper.bat
+```
+
+Then open:
+
+```text
 http://127.0.0.1:8000
-`
+```
+
+The SQLite database (`jobs.db`) is created automatically on first startup. Schema migrations and backfills run every time the app starts.
 
 ---
 
-## Telegram Bot Notifications (Optional)
+## Configuration
 
-1. Open the **Settings** modal in the web dashboard.
-2. Enter your **Telegram Bot Token** (from @BotFather) and **Chat ID** (from @userinfobot).
-3. Click **Test Alert** to verify, then enable **Telegram Notifications**.
+Open **Settings** in the top bar to configure:
+
+- **Auto-scan** — on/off and interval in minutes.
+- **Desktop notifications** — Windows toasts.
+- **Telegram notifications** — bot token, chat ID, and a test message button.
+- **LinkedIn cookie (`li_at`)** — required for logged-in LinkedIn scans and recruiter posts.
+- **Match keywords** — positive and negative keywords used by the match score.
+- **Tax/ZUS settings** — used for the “na rękę” salary estimate.
+- **Follow-up threshold** — number of days before an application is considered stale.
+
+### Telegram setup
+
+1. Create a bot with **@BotFather** and copy the token.
+2. Get your chat ID from **@userinfobot**.
+3. Paste both into Settings.
+4. Click **Test Alert**, then enable Telegram notifications.
+
+### LinkedIn cookie setup
+
+1. Log in to LinkedIn in your browser.
+2. Copy the `li_at` cookie value.
+3. Paste it into Settings → LinkedIn.
+4. Optionally install the `extensions/linkedin-cookie-sync` extension (Chrome/Brave, Developer mode → Load unpacked) to sync the cookie automatically to `127.0.0.1:8000`.
+
+---
+
+## REST API overview
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET | `/api/jobs?status=...` | List offers for a tab |
+| GET | `/api/jobs/counts` | Counters for all tabs |
+| PUT | `/api/jobs/{id}/status` | Change tab/status |
+| PATCH | `/api/jobs/{id}/pipeline` | Update stage, notes, salary, interview date |
+| POST | `/api/jobs/manual` | Add an offer manually |
+| POST | `/api/jobs/preview-url` | Fetch metadata from a URL |
+| POST | `/api/jobs/{id}/snapshot` | Save an offline description snapshot |
+| GET | `/api/jobs/{id}/activity` | Recruitment timeline |
+| GET | `/api/insights` | Salary and market statistics |
+| GET | `/api/export/csv` | CSV export |
+| POST | `/api/refresh?portal=ALL&deep=false` | Start a scan |
+| GET | `/api/scraper/status` | Live scan progress |
+| GET | `/api/portals/health` | Portal availability |
+| GET/POST | `/api/settings` | Read/update settings |
+| POST | `/api/test-notification` | Test Telegram/desktop alerts |
+| GET/POST | `/api/recruiter-posts...` | LinkedIn recruiter posts workflow |
+| POST | `/api/admin/clean-duplicates` | Clean duplicate offers in the database |
+
+---
+
+## Data & privacy
+
+`jobs.db` stores your offers, notes, salary expectations, and settings — including the Telegram token and LinkedIn cookie. It is **excluded from Git** via `.gitignore`. Do not share the database or `scraper.log` publicly.
+
+Supported API docs are available at `http://127.0.0.1:8000/docs` while the app is running.
+
+---
+
+## Backups
+
+Create a ZIP backup of the working project (source, database, extensions, tests) while the app is stopped:
+
+```powershell
+$stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+$zip = "backups\JobFetcher_backup_$stamp.zip"
+$items = Get-ChildItem -Force | Where-Object { $_.Name -notin @('.git', '__pycache__', 'backups') }
+Compress-Archive -Path $items.FullName -DestinationPath $zip -CompressionLevel Optimal
+```
+
+Backups are stored in `backups/` and are not committed to Git.
+
+---
+
+## Notes & troubleshooting
+
+- **Scans return nothing / portals block requests** — job boards change markup and rate-limit often. Check `scraper.log`, use **Portal health**, and update the relevant scraper.
+- **LinkedIn authwall / 429** — refresh the `li_at` cookie in Settings.
+- **No toast notifications** — `windows-toasts` works only on Windows 10/11; notifications must also be enabled in Settings.
+- **Styles or icons missing** — Tailwind and Lucide are loaded from CDNs; check your internet connection.
+- **`jobs.db` is locked** — do not run two app instances against the same database.
+- **Large `scraper.log`** — it is rotated only manually; delete it while the app is stopped.
+
+---
+
+## Disclaimer
+
+This project is intended for personal job-search use. Scraping job portals may be subject to their terms of service and rate limits. Use it responsibly, keep scan intervals reasonable, and do not redistribute scraped content.

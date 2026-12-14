@@ -9,11 +9,187 @@ import re
 import requests
 import urllib.request
 import threading
+import os
+from contextlib import contextmanager
 from datetime import datetime
 import company_scrapers
-
 _SCRAPER_LOCK = threading.Lock()
 _POSTS_SCRAPER_LOCK = threading.Lock()
+
+# --- Scan watchdog -----------------------------------------------------------
+# Playwright calls (notably browser.close() after a redirect loop) can block
+# forever. A stalled scan would hold the scraper lock and block all future
+# scans. The watchdog watches scan progress and, when a scan makes no progress
+# for SCAN_STALL_TIMEOUT_SECONDS (or runs past SCAN_MAX_DURATION_SECONDS),
+# force-terminates the Playwright driver. Killing the driver makes the blocked
+# call raise "Connection closed while reading from the driver", which unwinds
+# the scan worker and releases the locks so the app recovers on its own.
+SCAN_STALL_TIMEOUT_SECONDS = 300        # no progress for 5 min => consider hung
+SCAN_MAX_DURATION_SECONDS = 60 * 60     # hard cap: 60 minutes
+WATCHDOG_POLL_SECONDS = 10
+_WATCHDOG_STARTED = False
+_WATCHDOG_START_LOCK = threading.Lock()
+_LAST_PROGRESS_TS = 0.0
+
+
+def _iter_descendant_processes(root_pid):
+    """Return [(pid, exe_name)] for all descendants of root_pid (Windows only)."""
+    import ctypes as C
+    from ctypes import wintypes
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID = C.c_void_p(-1).value
+
+    class PROCESSENTRY32(C.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", C.POINTER(C.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", C.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", C.c_char * 260),
+        ]
+
+    kernel32 = C.windll.kernel32
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == INVALID:
+        return []
+    entries = []
+    try:
+        entry = PROCESSENTRY32()
+        entry.dwSize = C.sizeof(PROCESSENTRY32)
+        if kernel32.Process32First(snap, C.byref(entry)):
+            while True:
+                entries.append((
+                    entry.th32ProcessID,
+                    entry.th32ParentProcessID,
+                    entry.szExeFile.decode(errors="ignore"),
+                ))
+                if not kernel32.Process32Next(snap, C.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(snap)
+
+    children = {}
+    for pid, ppid, name in entries:
+        children.setdefault(ppid, []).append((pid, name))
+
+    result = []
+    stack = [root_pid]
+    while stack:
+        current = stack.pop()
+        for pid, name in children.get(current, []):
+            result.append((pid, name))
+            stack.append(pid)
+    return result
+
+
+_BROWSER_PROCESS_NAMES = {
+    "node.exe",
+    "chrome.exe",
+    "chrome-headless-shell.exe",
+    "headless_shell.exe",
+    "chromium.exe",
+}
+
+
+def _terminate_process(pid):
+    import ctypes as C
+    PROCESS_TERMINATE = 0x0001
+    handle = C.windll.kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+    if not handle:
+        return False
+    try:
+        C.windll.kernel32.TerminateProcess(handle, 1)
+    finally:
+        C.windll.kernel32.CloseHandle(handle)
+    return True
+
+
+def _force_kill_scan_browser():
+    """Kill the Playwright driver + headless browser processes owned by this app."""
+    killed = []
+    for pid, name in _iter_descendant_processes(os.getpid()):
+        if name.lower() in _BROWSER_PROCESS_NAMES:
+            if _terminate_process(pid):
+                killed.append(f"{name}({pid})")
+    return killed
+
+
+def _watchdog_loop():
+    global _LAST_PROGRESS_TS
+    while True:
+        time.sleep(WATCHDOG_POLL_SECONDS)
+        try:
+            state = SCRAPER_STATE
+            if not state.get("is_running"):
+                continue
+            if state.get("watchdog_aborted"):
+                continue
+            now = time.time()
+            started = float(state.get("start_time") or 0) or now
+            last = _LAST_PROGRESS_TS or started
+            if now - started > SCAN_MAX_DURATION_SECONDS:
+                reason = f"scan exceeded max duration ({int(now - started)}s)"
+            elif now - last > SCAN_STALL_TIMEOUT_SECONDS:
+                reason = f"no scan progress for {int(now - last)}s"
+            else:
+                continue
+            state["cancel_requested"] = True
+            state["watchdog_aborted"] = True
+            state["current_status"] = "Scan hung — force-stopping..."
+            logger.warning(f"Watchdog: {reason}; terminating Playwright driver to unblock scan.")
+            killed = _force_kill_scan_browser()
+            if killed:
+                logger.warning(f"Watchdog: terminated {', '.join(killed)}")
+            else:
+                logger.warning("Watchdog: no browser processes found to terminate.")
+        except Exception as e:
+            logger.error(f"Watchdog error: {e}")
+
+
+def start_watchdog():
+    """Start the scan watchdog thread once (safe to call multiple times)."""
+    global _WATCHDOG_STARTED
+    with _WATCHDOG_START_LOCK:
+        if _WATCHDOG_STARTED:
+            return
+        _WATCHDOG_STARTED = True
+    threading.Thread(target=_watchdog_loop, name="scan-watchdog", daemon=True).start()
+    logger.info(
+        f"Scan watchdog started (stall timeout {SCAN_STALL_TIMEOUT_SECONDS}s, "
+        f"max duration {SCAN_MAX_DURATION_SECONDS}s)."
+    )
+
+
+def _mark_scan_start():
+    """Reset the watchdog progress clock when a new scan begins."""
+    global _LAST_PROGRESS_TS
+    _LAST_PROGRESS_TS = time.time()
+    SCRAPER_STATE["watchdog_aborted"] = False
+
+
+@contextmanager
+def _safe_scan_browser():
+    """Playwright context that turns a watchdog/stop driver-kill into a clean exit.
+
+    When the watchdog (or a stop) force-kills the Playwright driver, any pending
+    Playwright call raises "Connection closed while reading from the driver".
+    This wrapper swallows that error so the scan can still finalize the partial
+    results it already collected instead of surfacing a 500 to the caller.
+    """
+    try:
+        with sync_playwright() as p:
+            yield p
+    except Exception as e:
+        if SCRAPER_STATE.get("watchdog_aborted") or is_stop_requested():
+            logger.warning(f"Playwright phase aborted (watchdog/stop): {e}")
+        else:
+            raise
 
 METRICS = {
     "scanned": 0,
@@ -24,6 +200,9 @@ METRICS = {
 
 SCRAPER_STATE = {
     "is_running": False,
+    "cancel_requested": False,
+    "cancelled": False,
+    "watchdog_aborted": False,
     "portal": "ALL",
     "deep": False,
     "scanned": 0,
@@ -39,6 +218,17 @@ SCRAPER_STATE = {
     "start_time": 0
 }
 
+def request_stop() -> bool:
+    """Requests a graceful stop of the currently running scan."""
+    if not SCRAPER_STATE.get("is_running"):
+        return False
+    SCRAPER_STATE["cancel_requested"] = True
+    SCRAPER_STATE["current_status"] = "Stopping scan..."
+    return True
+
+def is_stop_requested() -> bool:
+    return bool(SCRAPER_STATE.get("cancel_requested"))
+
 def reset_metrics():
     global METRICS, SCRAPER_STATE
     METRICS = {
@@ -49,6 +239,9 @@ def reset_metrics():
     }
     SCRAPER_STATE = {
         "is_running": False,
+        "cancel_requested": False,
+        "cancelled": False,
+        "watchdog_aborted": False,
         "portal": "ALL",
         "deep": False,
         "scanned": 0,
@@ -65,7 +258,8 @@ def reset_metrics():
     }
 
 def update_progress(portal: str = "", title: str = "", status: str = ""):
-    global SCRAPER_STATE
+    global SCRAPER_STATE, _LAST_PROGRESS_TS
+    _LAST_PROGRESS_TS = time.time()
     if portal:
         SCRAPER_STATE["current_portal"] = portal
     if title:
@@ -223,6 +417,8 @@ def get_job_urls(page, list_url, link_selector, prefix="", max_urls=15):
         # Scroll to load more — deep search scrolls much more
         scroll_count = max(4, min(18, max_urls // 7))
         for _ in range(scroll_count):
+            if is_stop_requested():
+                break
             page.mouse.wheel(0, 2500)
             page.wait_for_timeout(1000)
         
@@ -305,6 +501,8 @@ def scrape_jjit(browser, deep=False):
     urls = list(set(urls))
     
     for url in urls:
+        if is_stop_requested():
+            break
         if is_known_url_in_db(url):
             record_scanned("JJIT", url)
             record_known_duplicate("JJIT", url.split('/job-offer/')[-1])
@@ -735,7 +933,11 @@ def scrape_pracuj(browser, deep=False):
     seen_urls = set()
     
     for base_url, max_pages in base_queries:
+        if is_stop_requested():
+            break
         for page_num in range(1, max_pages + 1):
+            if is_stop_requested():
+                break
             if page_num == 1:
                 q_url = base_url
             else:
@@ -939,6 +1141,8 @@ def scrape_protocol(browser, deep=False):
             logger.info(f"Protocol found {len(offers)} offers on {s_url}")
             
             for o in offers:
+                if is_stop_requested():
+                    break
                 title = o.get("title", "").strip()
                 company = o.get("employer", "Unknown Company").strip()
                 url_name = o.get("offerUrlName", "")
@@ -1098,7 +1302,11 @@ def scrape_bulldogjob(browser, deep=False):
     ]
     
     for base in base_search_urls:
+        if is_stop_requested():
+            break
         for pg in range(1, max_pages + 1):
+            if is_stop_requested():
+                break
             url = f"{base}?page={pg}" if pg > 1 else base
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=15000)
@@ -1748,6 +1956,8 @@ def scrape_linkedin(browser, deep=False):
         
     card_data = {}
     for query_url, default_remote in search_queries:
+        if is_stop_requested():
+            break
         page = context.new_page()
         try:
             page.goto(query_url, wait_until="domcontentloaded", timeout=12000)
@@ -1891,6 +2101,8 @@ def scrape_linkedin(browser, deep=False):
     # Inspect up to 60 in normal, 100 in deep
     limit = 100 if deep else 60
     for url, item in candidates[:limit]:
+        if is_stop_requested():
+            break
         if is_candidate_in_db((url, item)) or is_known_url_in_db(url):
             record_known_duplicate("LinkedIn", item.get('title') or url)
             continue
@@ -2149,6 +2361,8 @@ def scrape_rocketjobs(browser, deep=False):
             }""")
             
             for c in cards:
+                if is_stop_requested():
+                    break
                 url = c['url']
                 if not url:
                     continue
@@ -2503,6 +2717,8 @@ def scrape_qaboard(browser, deep=False):
             # Scroll down to load all listings
             scroll_count = 8 if deep else 4
             for _ in range(scroll_count):
+                if is_stop_requested():
+                    break
                 page.mouse.wheel(0, 1500)
                 page.wait_for_timeout(1000)
                 
@@ -2512,6 +2728,8 @@ def scrape_qaboard(browser, deep=False):
             articles = soup.find_all('article')
             
             for art in articles:
+                if is_stop_requested():
+                    break
                 card_text = art.get_text(separator=' | ', strip=True).replace('\u2013', '-').replace('\u2014', '-').replace('–', '-')
                 job_url = ""
                 for a in art.find_all('a', href=True):
@@ -2824,6 +3042,7 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
         SCRAPER_STATE["portal_index"] = 1
         SCRAPER_STATE["total_portals"] = 2
         SCRAPER_STATE["start_time"] = time.time()
+        _mark_scan_start()
 
         li_at = database.get_setting('linkedin_cookie_li_at', '').strip()
         cookie_expired = bool(li_at and database.get_setting('linkedin_cookie_expired_flag', 'false') == 'true')
@@ -2840,7 +3059,7 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
             f'https://www.linkedin.com/search/results/content/?keywords={quote_plus("(\"tester\" OR \"qa\") AND (\"gdańsk\" OR \"gdynia\" OR \"trójmiasto\" OR \"zdalnie\") AND (\"szukam\" OR \"szukamy\" OR \"rekrutacja\" OR \"widełki\")")}&datePosted={quote_plus(date_filter)}&sortBy=%22date_posted%22',
         ]
 
-        with sync_playwright() as p:
+        with _safe_scan_browser() as p:
             browser = p.chromium.launch(
                 headless=True,
                 args=[
@@ -2863,6 +3082,8 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
                     page = ctx.new_page()
                     try:
                         for q_idx, q_url in enumerate(content_queries):
+                            if is_stop_requested():
+                                break
                             update_progress("LI Posts", f"Content query {q_idx + 1}/{len(content_queries)}", "Scanning LinkedIn Feed...")
                             try:
                                 page.goto(q_url, wait_until="domcontentloaded", timeout=15000)
@@ -2970,7 +3191,7 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
                 from urllib.parse import unquote
                 SCRAPER_STATE["portal_index"] = 2
                 update_progress("LI Posts", "Public Post Discovery...", "Checking indexed LinkedIn activity posts...")
-                pub_queries = [
+                pub_queries = [] if is_stop_requested() else [
                     'site:linkedin.com/posts "testera manualnego"',
                     'site:linkedin.com/posts "tester manualny" szukamy OR szukam',
                     'site:linkedin.com/posts "tester manualny" b2b OR zdalnie',
@@ -2987,6 +3208,8 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
                 pub_page = pub_ctx.new_page()
                 try:
                     for pq_idx, pq in enumerate(pub_queries):
+                        if is_stop_requested():
+                            break
                         update_progress("LI Posts", f"Public query {pq_idx + 1}/{len(pub_queries)}", "Scanning indexed LinkedIn posts...")
                         try:
                             search_url = f"https://pl.search.yahoo.com/search?p={quote_plus(pq)}"
@@ -3008,6 +3231,8 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
                     pub_ctx.close()
 
                 for urn, p_url in discovered_urls[:25]:
+                    if is_stop_requested():
+                        break
                     record_scanned("LI Posts", p_url)
                     res = fetch_single_linkedin_post(p_url, force_accept=False)
                     if res and res.get('accepted'):
@@ -3020,14 +3245,25 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
                         else:
                             record_rejected_other("LI Posts", urn, reason)
             finally:
-                browser.close()
+                try:
+                    browser.close()
+                except Exception as e:
+                    logger.warning(f"browser.close() failed (ignored): {e}")
 
-        SCRAPER_STATE["current_status"] = "Scan complete"
+        cancelled = is_stop_requested()
+        SCRAPER_STATE["cancelled"] = cancelled
+        watchdog_aborted = bool(SCRAPER_STATE.get("watchdog_aborted"))
+        if watchdog_aborted:
+            SCRAPER_STATE["current_status"] = "Scan hung — stopped by watchdog"
+        else:
+            SCRAPER_STATE["current_status"] = "Scan stopped by user" if cancelled else "Scan complete"
         return {
             "posts": matched_posts,
             "metrics": dict(METRICS),
             "cookie_used": valid_cookie,
-            "cookie_expired": cookie_expired
+            "cookie_expired": cookie_expired,
+            "cancelled": cancelled,
+            "watchdog_aborted": watchdog_aborted
         }
     finally:
         SCRAPER_STATE["is_running"] = False
@@ -3196,11 +3432,12 @@ def run_scraper(portal="ALL", deep=False):
         SCRAPER_STATE["portal_index"] = 0
         SCRAPER_STATE["total_portals"] = len(tasks)
         SCRAPER_STATE["start_time"] = time.time()
+        _mark_scan_start()
         
         all_raw_jobs = []
         
         # headless=True with stealth flags prevents unwanted desktop windows and hangs
-        with sync_playwright() as p:
+        with _safe_scan_browser() as p:
             browser = p.chromium.launch(
                 headless=True,
                 args=[
@@ -3212,6 +3449,9 @@ def run_scraper(portal="ALL", deep=False):
             )
             try:
                 for idx, (p_name, scraper_func) in enumerate(tasks):
+                    if is_stop_requested():
+                        SCRAPER_STATE["cancelled"] = True
+                        break
                     SCRAPER_STATE["portal_index"] = idx + 1
                     SCRAPER_STATE["current_portal"] = p_name
                     SCRAPER_STATE["current_job"] = f"Connecting to {p_name}..."
@@ -3220,20 +3460,32 @@ def run_scraper(portal="ALL", deep=False):
                         all_raw_jobs.extend(scraper_func(browser, deep))
                     except Exception as e:
                         logger.error(f"Error scraping {p_name}: {e}")
+                    if is_stop_requested():
+                        SCRAPER_STATE["cancelled"] = True
+                        break
             finally:
-                browser.close()
+                try:
+                    browser.close()
+                except Exception as e:
+                    logger.warning(f"browser.close() failed (ignored): {e}")
             
+        cancelled = is_stop_requested()
+        watchdog_aborted = bool(SCRAPER_STATE.get("watchdog_aborted"))
         SCRAPER_STATE["portal_index"] = len(tasks)
         SCRAPER_STATE["current_portal"] = "ALL" if portal.upper() == "ALL" else portal
-        SCRAPER_STATE["current_job"] = "Deduplicating offers..."
-        SCRAPER_STATE["current_status"] = "Deduplicating & finalizing..."
+        SCRAPER_STATE["current_job"] = "Finalizing partial results..." if cancelled else "Deduplicating offers..."
+        SCRAPER_STATE["current_status"] = "Scan stopped by user" if cancelled else "Deduplicating & finalizing..."
         
         initial_count = len(all_raw_jobs)
         deduplicated = parsers.deduplicate_jobs(all_raw_jobs)
         dedup_diff = initial_count - len(deduplicated)
         METRICS["duplicates"] += dedup_diff
         SCRAPER_STATE["duplicates"] += dedup_diff
-        SCRAPER_STATE["current_status"] = "Scan complete"
+        if watchdog_aborted:
+            SCRAPER_STATE["current_status"] = "Scan hung — stopped by watchdog"
+        elif not cancelled:
+            SCRAPER_STATE["current_status"] = "Scan complete"
+        SCRAPER_STATE["cancelled"] = cancelled
         
         final_jobs = []
         for job in deduplicated:
@@ -3250,11 +3502,16 @@ def run_scraper(portal="ALL", deep=False):
                 'description_snapshot': job.get('description_snapshot', '')
             })
         
-        logger.info(f"FINAL: {len(final_jobs)} unique valid jobs from {len(all_raw_jobs)} raw matches")
+        logger.info(
+            f"{'STOPPED' if cancelled else 'FINAL'}: {len(final_jobs)} unique valid jobs "
+            f"from {len(all_raw_jobs)} raw matches"
+        )
         return {
             "jobs": final_jobs,
             "metrics": dict(METRICS),
-            "audit_log": list(AUDIT_LOG)
+            "audit_log": list(AUDIT_LOG),
+            "cancelled": cancelled,
+            "watchdog_aborted": watchdog_aborted
         }
     finally:
         SCRAPER_STATE["is_running"] = False

@@ -425,14 +425,21 @@ def auto_scrape_and_notify():
         if getattr(scraper, "SCRAPER_STATE", {}).get("is_running"):
             logger.info("Skipping auto-scan because a scan is already in progress.")
             return
-        now_iso = datetime.now(timezone.utc).isoformat()
-        database.set_setting('last_scan_time', now_iso)
         scrape_res = scraper.run_scraper(portal='ALL', deep=False)
         if isinstance(scrape_res, dict) and scrape_res.get('already_running'):
             return
+        cancelled = bool(isinstance(scrape_res, dict) and scrape_res.get('cancelled'))
+        watchdog_aborted = bool(isinstance(scrape_res, dict) and scrape_res.get('watchdog_aborted'))
+        database.set_setting('last_scan_time', datetime.now(timezone.utc).isoformat())
         new_jobs = scrape_res.get('jobs', []) if isinstance(scrape_res, dict) else (scrape_res or [])
         added_jobs, _ = insert_scraped_jobs(new_jobs)
         
+        if cancelled:
+            if watchdog_aborted:
+                logger.warning(f"Auto-scan was hung and force-stopped by watchdog; kept {len(added_jobs)} partial jobs and skipped alerts.")
+            else:
+                logger.info(f"Auto-scan stopped by user; kept {len(added_jobs)} partial jobs and skipped alerts.")
+            return
         if added_jobs:
             logger.info(f"Auto-scan found {len(added_jobs)} new jobs! Sending alerts...")
             notifier.notify_new_jobs(added_jobs)
@@ -503,7 +510,8 @@ async def background_scheduler_loop():
                     should_run = True
                     
             if should_run:
-                database.set_setting('last_scan_time', now.isoformat())
+                # last_scan_time is updated by auto_scrape_and_notify only after a scan
+                # actually runs, so a skipped (already-running) cycle is retried shortly.
                 loop = asyncio.get_event_loop()
                 await loop.run_in_executor(None, auto_scrape_and_notify)
         except Exception as e:
@@ -511,6 +519,8 @@ async def background_scheduler_loop():
 
 @app.on_event("startup")
 async def startup_event():
+    import scraper
+    scraper.start_watchdog()
     asyncio.create_task(background_scheduler_loop())
 
 def fetch_and_save_job_snapshot(job_id: int) -> dict:
@@ -1589,6 +1599,20 @@ def get_scraper_status():
     import scraper
     return getattr(scraper, "SCRAPER_STATE", {})
 
+@app.post("/api/scraper/stop")
+def stop_scraper():
+    import scraper
+    state = getattr(scraper, "SCRAPER_STATE", {})
+    if not state.get("is_running"):
+        raise HTTPException(status_code=409, detail="No scan is currently running")
+    if state.get("cancel_requested"):
+        return {"stopped": True, "already_stopping": True, "message": "The scan is already stopping."}
+    scraper.request_stop()
+    return {
+        "stopped": True,
+        "message": "Stop requested. The scan will end after the current network request finishes."
+    }
+
 @app.post("/api/admin/clean-duplicates")
 def clean_database_duplicates_route():
     res = database.clean_database_duplicates()
@@ -1607,6 +1631,8 @@ async def refresh_jobs(portal: str = 'ALL', deep: bool = False):
     scrape_result = await asyncio.to_thread(scraper.run_scraper, portal, deep)
     if isinstance(scrape_result, dict) and scrape_result.get("already_running"):
         raise HTTPException(status_code=409, detail="Scan already running")
+    cancelled = bool(isinstance(scrape_result, dict) and scrape_result.get("cancelled"))
+    watchdog_aborted = bool(isinstance(scrape_result, dict) and scrape_result.get("watchdog_aborted"))
     if isinstance(scrape_result, dict):
         new_jobs = scrape_result.get("jobs", [])
         metrics = scrape_result.get("metrics", {})
@@ -1617,7 +1643,7 @@ async def refresh_jobs(portal: str = 'ALL', deep: bool = False):
     added_jobs, db_duplicates = await asyncio.to_thread(insert_scraped_jobs, new_jobs)
     added = len(added_jobs)
     
-    if added_jobs:
+    if added_jobs and not cancelled:
         await asyncio.to_thread(notifier.notify_new_jobs, added_jobs)
         
     y_duplicates = metrics.get("duplicates", 0) + db_duplicates
@@ -1628,13 +1654,20 @@ async def refresh_jobs(portal: str = 'ALL', deep: bool = False):
     if total_scanned == 0:
         total_scanned = added + y_duplicates + total_rejected
 
-    message = f"Found {total_scanned} offers, rejected {total_rejected} of them, {added} were added to NEW."
+    if watchdog_aborted:
+        message = f"Scan hung and was force-stopped by the watchdog. Kept {added} partially found offers in NEW; skipped notifications."
+    elif cancelled:
+        message = f"Scan stopped by user. Kept {added} partially found offers in NEW; skipped notifications."
+    else:
+        message = f"Found {total_scanned} offers, rejected {total_rejected} of them, {added} were added to NEW."
     
     now_iso = datetime.now(timezone.utc).isoformat()
     database.set_setting('last_scan_time', now_iso)
     
     return {
         "message": message,
+        "cancelled": cancelled,
+        "watchdog_aborted": watchdog_aborted,
         "last_scan_time": now_iso,
         "summary": {
             "total_found": total_scanned,
@@ -1693,18 +1726,27 @@ async def scan_recruiter_posts_endpoint(hours: int = 24):
     metrics = res.get("metrics", {})
     total_scanned = metrics.get("scanned", 0)
     added_count = len(added_posts)
+    cancelled = bool(res.get("cancelled"))
+    watchdog_aborted = bool(res.get("watchdog_aborted"))
     if res.get("cookie_used"):
         cookie_mode = "Authenticated LinkedIn Content Search"
     elif res.get("cookie_expired"):
         cookie_mode = "Public Search Fallback — your li_at cookie in Settings is expired"
     else:
         cookie_mode = "Public Search + Activity URN Decoder"
-    msg = (
-        f"Scanned {total_scanned} recent LinkedIn posts ({hours_clamped}h window via {cookie_mode}): "
-        f"{added_count} new matching recruiter posts added ({duplicates} already in list)."
-    )
+    if watchdog_aborted:
+        msg = f"LinkedIn posts scan hung and was force-stopped by the watchdog: kept {added_count} matching posts ({duplicates} already in list)."
+    elif cancelled:
+        msg = f"LinkedIn posts scan stopped by user: kept {added_count} matching posts ({duplicates} already in list)."
+    else:
+        msg = (
+            f"Scanned {total_scanned} recent LinkedIn posts ({hours_clamped}h window via {cookie_mode}): "
+            f"{added_count} new matching recruiter posts added ({duplicates} already in list)."
+        )
     return {
         "message": msg,
+        "cancelled": cancelled,
+        "watchdog_aborted": watchdog_aborted,
         "cookie_used": bool(res.get("cookie_used")),
         "cookie_expired": bool(res.get("cookie_expired")),
         "added_count": added_count,

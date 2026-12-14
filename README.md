@@ -78,6 +78,8 @@ Stages: **To Apply → Applied → Recruiter Screen → Tech Interview → Offer
 ### Automation & notifications
 
 - **Background auto-scan** at a configurable interval (e.g. every 30/60 minutes).
+- **Manual stop** with a confirmation popup — the scanner finishes the current network request, keeps offers found so far, and skips notifications for the partial run.
+- **Stuck-scan watchdog** — if a scan makes no progress for 5 minutes (or exceeds 60 minutes), the app force-restarts the Playwright driver so a hung browser call cannot block all future scans.
 - Windows is kept awake while auto-scan is enabled (display sleep still allowed).
 - **Windows toast notifications** and optional **Telegram bot alerts**.
 - LinkedIn cookie-expiry warnings, with a helper extension for automatic `li_at` synchronization.
@@ -229,6 +231,7 @@ Open **Settings** in the top bar to configure:
 | GET | `/api/export/csv` | CSV export |
 | POST | `/api/refresh?portal=ALL&deep=false` | Start a scan |
 | GET | `/api/scraper/status` | Live scan progress |
+| POST | `/api/scraper/stop` | Gracefully stop the running scan |
 | GET | `/api/portals/health` | Portal availability |
 | GET/POST | `/api/settings` | Read/update settings |
 | POST | `/api/test-notification` | Test Telegram/desktop alerts |

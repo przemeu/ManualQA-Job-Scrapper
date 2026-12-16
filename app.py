@@ -446,14 +446,14 @@ def auto_scrape_and_notify():
         else:
             logger.info("Auto-scan completed: 0 new jobs.")
 
-        # Also scan LinkedIn Recruiter Posts in background if enabled & li_at cookie is configured and active
+        # Also scan LinkedIn Recruiter Posts in background when the app profile is logged in
         if database.get_setting('auto_scan_recruiter_posts', 'true').lower() == 'true':
             li_status = _get_linkedin_cookie_status(force_refresh=False)
             if li_status.get("valid"):
                 logger.info("Auto-scan: scanning LinkedIn Recruiter Posts (last 24h)...")
                 res_posts = scraper.scrape_linkedin_recruiter_posts(24)
                 if isinstance(res_posts, dict) and res_posts.get("cookie_expired"):
-                    _handle_li_cookie_expired(database.get_setting('linkedin_cookie_li_at', '').strip())
+                    _handle_li_cookie_expired()
                 found_posts = res_posts.get("posts", []) if isinstance(res_posts, dict) else []
                 if found_posts:
                     added_posts, _ = database.insert_recruiter_posts(found_posts)
@@ -461,7 +461,7 @@ def auto_scrape_and_notify():
                         logger.info(f"Auto-scan found {len(added_posts)} new recruiter posts! Sending alerts...")
                         notifier.notify_new_recruiter_posts(added_posts)
             else:
-                logger.info("Auto-scan: skipping LinkedIn Recruiter Posts (li_at cookie missing or expired).")
+                logger.info("Auto-scan: skipping LinkedIn Recruiter Posts (app profile not logged in).")
     except Exception as e:
         logger.error(f"Error in auto_scrape_and_notify: {e}")
 
@@ -1370,58 +1370,35 @@ def get_market_insights(scope: Optional[str] = "all"):
 _LI_COOKIE_STATUS_CACHE = {"ts": 0.0, "cookie": None, "status": None}
 
 
-def _handle_li_cookie_expired(li_at: str):
-    """Marks li_at as expired in DB and sends a one-shot Desktop/Telegram alert."""
-    database.set_setting('linkedin_cookie_expired_flag', 'true')
+def _handle_li_cookie_expired(li_at: str = ""):
+    """Marks the dedicated LinkedIn app profile as logged out and sends a one-shot alert."""
+    database.set_setting('linkedin_profile_logged_in', 'false')
     _LI_COOKIE_STATUS_CACHE["status"] = None
     try:
         last_alerted = database.get_setting('last_li_expired_alert_cookie', '').strip()
-        if li_at and last_alerted != li_at:
-            database.set_setting('last_li_expired_alert_cookie', li_at)
+        marker = "linkedin-profile"
+        if last_alerted != marker:
+            database.set_setting('last_li_expired_alert_cookie', marker)
             notifier.notify_linkedin_cookie_expired()
     except Exception as e_alert:
-        logger.debug(f"Could not process cookie expiry alert: {e_alert}")
+        logger.debug(f"Could not process LinkedIn expiry alert: {e_alert}")
 
 
 def _get_linkedin_cookie_status(force_refresh: bool = False) -> dict:
     import time as _time
     import scraper
-    li_at = database.get_setting('linkedin_cookie_li_at', '').strip()
-    if not li_at:
-        return {"configured": False, "valid": False, "expired": False, "checked_at": _time.time()}
-
-    now = _time.time()
-    if not force_refresh:
-        expired_flag = database.get_setting('linkedin_cookie_expired_flag', 'false') == 'true'
-        status = {
-            "configured": True,
-            "valid": not expired_flag,
-            "expired": expired_flag,
-            "checked_at": now,
-        }
-        _LI_COOKIE_STATUS_CACHE["ts"] = now
-        _LI_COOKIE_STATUS_CACHE["cookie"] = li_at
-        _LI_COOKIE_STATUS_CACHE["status"] = status
-        return status
-
-    is_valid = scraper.is_linkedin_cookie_valid(li_at)
-    database.set_setting('linkedin_cookie_expired_flag', 'false' if is_valid else 'true')
-    status = {
-        "configured": True,
-        "valid": bool(is_valid),
-        "expired": not bool(is_valid),
-        "checked_at": now,
-    }
-    _LI_COOKIE_STATUS_CACHE["ts"] = now
-    _LI_COOKIE_STATUS_CACHE["cookie"] = li_at
+    login_in_progress = bool(scraper.LI_LOGIN_STATE.get("in_progress"))
+    if force_refresh and not login_in_progress:
+        scraper.check_linkedin_profile_login()
+    status = scraper.get_linkedin_profile_status()
+    status["checked_at"] = _time.time()
+    _LI_COOKIE_STATUS_CACHE["ts"] = status["checked_at"]
     _LI_COOKIE_STATUS_CACHE["status"] = status
-
-    if is_valid:
+    if status.get("valid"):
         if database.get_setting('last_li_expired_alert_cookie', '').strip():
             database.set_setting('last_li_expired_alert_cookie', '')
-    else:
-        _handle_li_cookie_expired(li_at)
-
+    elif status.get("expired"):
+        _handle_li_cookie_expired()
     return status
 
 
@@ -1539,18 +1516,49 @@ def sync_linkedin_cookie(req: LinkedInCookieSyncRequest):
         database.set_setting('linkedin_extra_cookies_json', json.dumps(req.extra_cookies))
     if req.user_agent:
         database.set_setting('linkedin_user_agent', req.user_agent.strip())
-    # Trust live Brave session cookie without firing extra python-requests probes that could invalidate it
-    database.set_setting('linkedin_cookie_expired_flag', 'false')
-    database.set_setting('last_li_expired_alert_cookie', '')
-    li_status = {"configured": True, "valid": True, "expired": False, "checked_at": _time.time()}
+    # Deprecated: LinkedIn auth now uses the dedicated app profile. The synced
+    # li_at is stored for compatibility but never reused by automation.
+    li_status = _get_linkedin_cookie_status(force_refresh=False)
     _LI_COOKIE_STATUS_CACHE["ts"] = li_status["checked_at"]
     _LI_COOKIE_STATUS_CACHE["cookie"] = new_val
     _LI_COOKIE_STATUS_CACHE["status"] = li_status
     return {
         "ok": True,
         "updated": updated,
+        "deprecated": True,
+        "message": "li_at sync is deprecated; use the app's dedicated LinkedIn login.",
         "linkedin_status": li_status,
     }
+
+
+@app.post("/api/linkedin/login")
+def linkedin_login():
+    """Open a visible browser window so the user can log in to the app's own LinkedIn profile."""
+    import scraper
+    if getattr(scraper, "SCRAPER_STATE", {}).get("is_running"):
+        raise HTTPException(status_code=409, detail="A scan is running. Wait for it to finish before logging in to LinkedIn.")
+    res = scraper.start_linkedin_login()
+    if not res.get("started"):
+        raise HTTPException(status_code=409, detail=res.get("message") or "Could not start LinkedIn login")
+    return res
+
+
+@app.get("/api/linkedin/profile/status")
+def linkedin_profile_status():
+    import scraper
+    return scraper.get_linkedin_profile_status()
+
+
+@app.post("/api/linkedin/logout")
+def linkedin_logout():
+    """Sign out of the app's dedicated LinkedIn profile (does not touch the user's browser)."""
+    import scraper
+    if getattr(scraper, "SCRAPER_STATE", {}).get("is_running"):
+        raise HTTPException(status_code=409, detail="A scan is running. Wait for it to finish before signing out.")
+    res = scraper.reset_linkedin_profile()
+    if not res.get("ok"):
+        raise HTTPException(status_code=409, detail=res.get("message") or "Could not reset LinkedIn profile")
+    return res
 
 @app.post("/api/settings")
 def save_settings(update: SettingsUpdate):
@@ -1562,7 +1570,8 @@ def save_settings(update: SettingsUpdate):
     database.set_setting('telegram_notifications', update.telegram_notifications)
     database.set_setting('telegram_token', update.telegram_token)
     database.set_setting('telegram_chat_id', update.telegram_chat_id)
-    database.set_setting('linkedin_cookie_li_at', update.linkedin_cookie_li_at)
+    if update.linkedin_cookie_li_at:
+        database.set_setting('linkedin_cookie_li_at', update.linkedin_cookie_li_at)
     if update.match_positive_keywords is not None:
         database.set_setting('match_positive_keywords', update.match_positive_keywords)
     if update.match_negative_keywords is not None:
@@ -1573,7 +1582,7 @@ def save_settings(update: SettingsUpdate):
         database.set_setting('zus_mode', update.zus_mode)
     if update.followup_days_threshold is not None:
         database.set_setting('followup_days_threshold', update.followup_days_threshold)
-    li_status = _get_linkedin_cookie_status(force_refresh=True)
+    li_status = _get_linkedin_cookie_status(force_refresh=False)
     return {
         "message": "Settings saved successfully",
         "settings": database.get_all_settings(),
@@ -1729,9 +1738,9 @@ async def scan_recruiter_posts_endpoint(hours: int = 24):
     cancelled = bool(res.get("cancelled"))
     watchdog_aborted = bool(res.get("watchdog_aborted"))
     if res.get("cookie_used"):
-        cookie_mode = "Authenticated LinkedIn Content Search"
+        cookie_mode = "Authenticated LinkedIn Content Search (app profile)"
     elif res.get("cookie_expired"):
-        cookie_mode = "Public Search Fallback — your li_at cookie in Settings is expired"
+        cookie_mode = "Public Search Fallback — the app's LinkedIn profile is not logged in"
     else:
         cookie_mode = "Public Search + Activity URN Decoder"
     if watchdog_aborted:
@@ -1749,6 +1758,7 @@ async def scan_recruiter_posts_endpoint(hours: int = 24):
         "watchdog_aborted": watchdog_aborted,
         "cookie_used": bool(res.get("cookie_used")),
         "cookie_expired": bool(res.get("cookie_expired")),
+        "profile_logged_in": bool(res.get("profile_logged_in")),
         "added_count": added_count,
         "duplicates": duplicates,
         "summary": metrics,

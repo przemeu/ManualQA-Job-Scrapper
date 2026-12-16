@@ -408,7 +408,7 @@
                             <span class="w-1.5 h-1.5 rounded-full bg-[#1E9E5A]"></span>
                             <span id="lastCheckedVal">Updated just now</span>
                         </div>
-                        <button type="button" onclick="openSettingsForLinkedInCookie()" id="liCookieHeaderPill" class="inline-flex items-center gap-1 px-2 py-0.2 rounded-full text-[10px] font-semibold border border-[#E5E3DE] bg-[#F7F6F3] text-[#5B6470] hover:opacity-85 transition-colors cursor-pointer" title="Status ciasteczka LinkedIn (li_at) — kliknij aby skonfigurować">
+                        <button type="button" onclick="openSettingsForLinkedInCookie()" id="liCookieHeaderPill" class="inline-flex items-center gap-1 px-2 py-0.2 rounded-full text-[10px] font-semibold border border-[#E5E3DE] bg-[#F7F6F3] text-[#5B6470] hover:opacity-85 transition-colors cursor-pointer" title="Status sesji LinkedIn w aplikacji — kliknij aby skonfigurować">
                             <span id="liCookieHeaderDot" class="w-1.5 h-1.5 rounded-full bg-[#8C95A0]"></span>
                             <span id="liCookieHeaderText">LI: ...</span>
                         </button>
@@ -441,7 +441,7 @@
                 <button onclick="openSettingsModal()" id="settingsBtn" class="w-8 h-8 rounded-[6px] border border-[#E5E3DE] bg-white hover:bg-[#F2F1ED] text-[#5B6470] hover:text-[#1F2328] flex items-center justify-center transition-colors cursor-pointer relative shadow-2xs" title="Settings, Alerts & Auto-Scan">
                     <i data-lucide="settings" class="w-4 h-4"></i>
                     <span id="autoScanPill" class="hidden absolute top-1 right-1 w-2 h-2 rounded-full bg-[#1E9E5A]"></span>
-                    <span id="liCookieExpiredDot" class="hidden absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-[#D9383A] text-white text-[9px] font-bold flex items-center justify-center border border-white" title="LinkedIn cookie (li_at) expired">!</span>
+                    <span id="liCookieExpiredDot" class="hidden absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-[#D9383A] text-white text-[9px] font-bold flex items-center justify-center border border-white" title="Sesja LinkedIn w aplikacji wymaga zalogowania">!</span>
                 </button>
 
                 <div class="h-4 w-px bg-[#E5E3DE] mx-1"></div>
@@ -549,20 +549,20 @@
         </div>
     </header>
 
-    <!-- Global LinkedIn Cookie Expired Banner -->
+    <!-- Global LinkedIn Session Banner -->
     <div id="liCookieGlobalBanner" class="hidden flex-shrink-0 bg-[#FDF2F1] border-b border-[#F3B8B2] px-4 sm:px-6 py-2 flex items-center justify-between gap-3">
         <div class="flex items-center gap-2.5 text-xs text-[#9E2A22]">
             <i data-lucide="alert-octagon" class="w-4 h-4 text-[#D9383A] flex-shrink-0"></i>
             <div>
-                <span class="font-semibold">Ciasteczko LinkedIn (<code>li_at</code>) wygasło!</span>
-                <span class="text-[#7A271A] ml-1">Skanowanie Recruiter Posts oraz zalogowany skan LinkedIn nie działają poprawnie, dopóki nie wkleisz nowego <code>li_at</code>.</span>
+                <span class="font-semibold">Sesja LinkedIn w aplikacji wymaga zalogowania!</span>
+                <span class="text-[#7A271A] ml-1">Recruiter Posts i zalogowany skan LinkedIn nie działają, dopóki nie zalogujesz się w oknie aplikacji. Twoja przeglądarka pozostaje nietknięta.</span>
             </div>
         </div>
         <div class="flex items-center gap-2 flex-shrink-0">
-            <button onclick="openSettingsForLinkedInCookie()" class="px-2.5 py-1 rounded-[6px] bg-[#D9383A] hover:bg-[#B42318] text-white text-xs font-medium cursor-pointer transition-colors shadow-2xs">
-                Zaktualizuj <code>li_at</code>
+            <button onclick="startLinkedInLogin()" class="px-2.5 py-1 rounded-[6px] bg-[#D9383A] hover:bg-[#B42318] text-white text-xs font-medium cursor-pointer transition-colors shadow-2xs">
+                Zaloguj się
             </button>
-            <button onclick="checkLinkedInCookieStatus(true)" class="px-2 py-1 rounded-[6px] bg-white border border-[#E5E3DE] hover:bg-[#F2F1ED] text-[#5B6470] text-xs font-medium cursor-pointer transition-colors" title="Sprawdź ponownie status ciasteczka">
+            <button onclick="checkLinkedInCookieStatus(true)" class="px-2 py-1 rounded-[6px] bg-white border border-[#E5E3DE] hover:bg-[#F2F1ED] text-[#5B6470] text-xs font-medium cursor-pointer transition-colors" title="Sprawdź ponownie status sesji">
                 Sprawdź
             </button>
         </div>
@@ -3739,10 +3739,8 @@
                 } else {
                     if (data.cookie_expired) {
                         applyLinkedInCookieUI({ configured: true, valid: false, expired: true });
-                        recruiterPostsCookieWarning = 'Ciasteczko LinkedIn (li_at) wygasło — skanowanie Recruiter Posts oraz zalogowany skan LinkedIn są nieaktywne. Zaktualizuj li_at w Settings.';
                     } else if (!data.cookie_used) {
                         applyLinkedInCookieUI({ configured: false, valid: false, expired: false });
-                        recruiterPostsCookieWarning = 'No LinkedIn li_at cookie configured in Settings — add li_at in Settings for live LinkedIn feed post search.';
                     } else {
                         applyLinkedInCookieUI({ configured: true, valid: true, expired: false });
                         recruiterPostsCookieWarning = '';
@@ -4226,7 +4224,8 @@
                 document.getElementById('setting-tg-notif').checked = (s.telegram_notifications === 'true');
                 document.getElementById('setting-tg-token').value = s.telegram_token || '';
                 document.getElementById('setting-tg-chat-id').value = s.telegram_chat_id || '';
-                document.getElementById('setting-linkedin-cookie').value = s.linkedin_cookie_li_at || '';
+                const liCookieInput = document.getElementById('setting-linkedin-cookie');
+                if (liCookieInput) liCookieInput.value = s.linkedin_cookie_li_at || '';
 
                 const posInp = document.getElementById('setting-match-positive');
                 if (posInp) posInp.value = s.match_positive_keywords ?? 'Manual, API, Postman, SQL, REST API, Jira, ISTQB, Web, Mobile';
@@ -4267,44 +4266,109 @@
             const headerPill = document.getElementById('liCookieHeaderPill');
             const headerDot = document.getElementById('liCookieHeaderDot');
             const headerText = document.getElementById('liCookieHeaderText');
+            const statusText = document.getElementById('liProfileStatusText');
 
-            if (st.expired) {
+            if (st.login_in_progress) {
+                if (badge) {
+                    badge.className = 'text-[10px] bg-[#EEF4FE] text-[#2F6FEB] font-semibold px-2 py-0.5 rounded-full border border-[#D3E2FD]';
+                    badge.textContent = 'Logowanie...';
+                }
+                if (statusText) statusText.textContent = st.message || 'Log in to LinkedIn in the opened window...';
+            } else if (st.expired) {
                 if (banner) banner.classList.remove('hidden');
                 if (dot) dot.classList.remove('hidden');
                 if (badge) {
                     badge.className = 'text-[10px] bg-[#FDF2F1] text-[#D9383A] font-semibold px-2 py-0.5 rounded-full border border-[#F3B8B2]';
-                    badge.textContent = 'Wygasło (Expired)';
+                    badge.textContent = 'Wymaga logowania';
                 }
                 if (headerPill) headerPill.className = 'inline-flex items-center gap-1 px-2 py-0.2 rounded-full text-[10px] font-semibold border border-[#F3B8B2] bg-[#FDF2F1] text-[#D9383A] hover:opacity-85 transition-colors cursor-pointer';
                 if (headerDot) headerDot.className = 'w-1.5 h-1.5 rounded-full bg-[#D9383A]';
-                if (headerText) headerText.textContent = 'LI: Wygasłe';
-                recruiterPostsCookieWarning = 'Ciasteczko LinkedIn (li_at) wygasło — skanowanie Recruiter Posts oraz zalogowany skan LinkedIn są nieaktywne. Zaktualizuj li_at w Settings.';
+                if (headerText) headerText.textContent = 'LI: Wymaga logowania';
+                if (statusText) statusText.textContent = 'Session expired or signed out. Click "Zaloguj się do LinkedIn" to reconnect.';
+                recruiterPostsCookieWarning = 'Sesja LinkedIn w aplikacji wygasła lub została wylogowana — Recruiter Posts i zalogowany skan LinkedIn są nieaktywne. Kliknij „Zaloguj się do LinkedIn” w Settings.';
             } else if (st.valid) {
                 if (banner) banner.classList.add('hidden');
                 if (dot) dot.classList.add('hidden');
                 if (badge) {
                     badge.className = 'text-[10px] bg-[#EDFBF4] text-[#1E9E5A] font-semibold px-2 py-0.5 rounded-full border border-[#C6F6D5]';
-                    badge.textContent = 'Aktywne (Valid)';
+                    badge.textContent = 'Połączone';
                 }
                 if (headerPill) headerPill.className = 'inline-flex items-center gap-1 px-2 py-0.2 rounded-full text-[10px] font-semibold border border-[#C6F6D5] bg-[#EDFBF4] text-[#1E9E5A] hover:opacity-85 transition-colors cursor-pointer';
                 if (headerDot) headerDot.className = 'w-1.5 h-1.5 rounded-full bg-[#1E9E5A]';
-                if (headerText) headerText.textContent = 'LI: Aktywne';
+                if (headerText) headerText.textContent = 'LI: Połączone';
+                if (statusText) statusText.textContent = 'Connected. Recruiter Posts and authenticated LinkedIn scans are active.';
                 recruiterPostsCookieWarning = '';
             } else {
                 if (banner) banner.classList.add('hidden');
                 if (dot) dot.classList.add('hidden');
                 if (badge) {
                     badge.className = 'text-[10px] bg-[#F2F1ED] text-[#5B6470] font-medium px-2 py-0.5 rounded-full border border-[#E5E3DE]';
-                    badge.textContent = 'Brak (Not set)';
+                    badge.textContent = 'Nie połączono';
                 }
                 if (headerPill) headerPill.className = 'inline-flex items-center gap-1 px-2 py-0.2 rounded-full text-[10px] font-semibold border border-[#E5E3DE] bg-[#F7F6F3] text-[#5B6470] hover:opacity-85 transition-colors cursor-pointer';
                 if (headerDot) headerDot.className = 'w-1.5 h-1.5 rounded-full bg-[#8C95A0]';
                 if (headerText) headerText.textContent = 'LI: Brak';
+                if (statusText) statusText.textContent = 'Not connected yet. Click "Zaloguj się do LinkedIn" to connect.';
             }
             if (currentTab === 'POSTS') {
                 applyFilters();
             }
             renderLucide();
+        }
+
+        let liLoginPollTimer = null;
+
+        async function startLinkedInLogin() {
+            try {
+                const res = await fetch('/api/linkedin/login', { method: 'POST' });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    showRefreshToast(data.detail || 'Could not open the LinkedIn login window.');
+                    return;
+                }
+                showRefreshToast('LinkedIn login window opened — log in there, it closes automatically.');
+                applyLinkedInCookieUI({ configured: true, valid: false, expired: true, login_in_progress: true, message: 'Opening LinkedIn login window...' });
+                if (liLoginPollTimer) clearInterval(liLoginPollTimer);
+                let elapsed = 0;
+                liLoginPollTimer = setInterval(async () => {
+                    elapsed += 2;
+                    try {
+                        const st = await (await fetch('/api/linkedin/profile/status')).json();
+                        applyLinkedInCookieUI(st);
+                        if (!st.login_in_progress) {
+                            clearInterval(liLoginPollTimer);
+                            liLoginPollTimer = null;
+                            if (st.valid) {
+                                showRefreshToast('LinkedIn connected! Recruiter Posts are now active.');
+                            } else {
+                                showRefreshToast(st.message || 'LinkedIn login did not complete.');
+                            }
+                            checkLinkedInCookieStatus(false);
+                        } else if (elapsed > 660) {
+                            clearInterval(liLoginPollTimer);
+                            liLoginPollTimer = null;
+                        }
+                    } catch (e) { /* keep polling */ }
+                }, 2000);
+            } catch (e) {
+                showRefreshToast('Network error while starting LinkedIn login.');
+            }
+        }
+
+        async function linkedinLogout() {
+            if (!confirm("Sign out of the app's LinkedIn profile?\n\nThis only removes the app's own Chromium profile — your browser session stays logged in.")) return;
+            try {
+                const res = await fetch('/api/linkedin/logout', { method: 'POST' });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    showRefreshToast(data.detail || 'Could not sign out of the app profile.');
+                    return;
+                }
+                showRefreshToast('App LinkedIn profile removed.');
+                await checkLinkedInCookieStatus(false);
+            } catch (e) {
+                showRefreshToast('Network error while signing out.');
+            }
         }
 
         setInterval(() => checkLinkedInCookieStatus(false), 5 * 60 * 1000);
@@ -4362,7 +4426,6 @@
                 telegram_notifications: document.getElementById('setting-tg-notif').checked ? 'true' : 'false',
                 telegram_token: document.getElementById('setting-tg-token').value.trim(),
                 telegram_chat_id: document.getElementById('setting-tg-chat-id').value.trim(),
-                linkedin_cookie_li_at: document.getElementById('setting-linkedin-cookie').value.trim(),
                 match_positive_keywords: (document.getElementById('setting-match-positive')?.value || '').trim(),
                 match_negative_keywords: (document.getElementById('setting-match-negative')?.value || '').trim(),
                 tax_mode: document.getElementById('setting-tax-mode')?.value || 'ryczalt_12',
@@ -4384,7 +4447,7 @@
 
                 if (data.linkedin_status && data.linkedin_status.expired) {
                     feedback.className = "text-xs text-center py-1.5 rounded-[6px] font-medium bg-[#FDF2F1] text-[#C8453B] border border-[#F8D7DA] block";
-                    feedback.innerText = "Zapisano, ale podane ciasteczko li_at jest wygasłe / nieprawidłowe!";
+                    feedback.innerText = "Zapisano. Uwaga: sesja LinkedIn w aplikacji wymaga zalogowania (Settings → LinkedIn).";
                 } else {
                     feedback.className = "text-xs text-center py-1.5 rounded-[6px] font-medium bg-[#EDFBF4] text-[#1E9E5A] border border-[#C6F6D5] block";
                     feedback.innerText = "Settings saved successfully!";
@@ -4864,7 +4927,7 @@
                     <div class="pt-2 border-t border-[#E5E3DE] flex items-center justify-between text-xs">
                         <div>
                             <span class="text-[#1F2328] font-medium block">Include LinkedIn Recruiter Posts</span>
-                            <span class="text-[10px] text-[#8C95A0]">Requires valid li_at cookie</span>
+                            <span class="text-[10px] text-[#8C95A0]">Requires app LinkedIn profile login</span>
                         </div>
                         <label class="relative inline-flex items-center cursor-pointer">
                             <input type="checkbox" id="setting-auto-scan-posts" class="sr-only peer">
@@ -4983,12 +5046,12 @@
                     </div>
                 </div>
 
-                <!-- LinkedIn Authentication (Optional) -->
+                <!-- LinkedIn Authentication (Dedicated App Profile) -->
                 <div class="p-3.5 bg-[#F7F6F3] border border-[#E5E3DE] rounded-[8px] space-y-2.5" id="settingsLinkedinSection">
                     <div class="flex items-center justify-between gap-2">
                         <div class="flex items-center gap-2 text-[#1F2328] font-semibold text-xs">
                             <i data-lucide="key-round" class="w-4 h-4 text-[#2F6FEB]"></i>
-                            <span>LinkedIn Session Cookie</span>
+                            <span>LinkedIn (dedicated app profile)</span>
                         </div>
                         <div class="flex items-center gap-1.5">
                             <span id="liCookieSettingsBadge" class="text-[10px] bg-[#EEF4FE] text-[#2F6FEB] font-medium px-2 py-0.5 rounded-full border border-[#D3E2FD]">Checking...</span>
@@ -4996,13 +5059,14 @@
                         </div>
                     </div>
                     <div class="text-[11px] text-[#5B6470] leading-relaxed">
-                        Allows scraper to browse as authenticated user — unlocks full remote badges and prevents guest redirects.
+                        The app logs in to LinkedIn in its <strong class="text-[#1F2328]">own separate Chromium profile</strong>, completely independent of Brave. Your normal browser session is never reused or invalidated.
                     </div>
-                    <div>
-                        <label class="font-medium text-[#5B6470] block mb-1 text-xs">Cookie <code>li_at</code>:</label>
-                        <input type="password" id="setting-linkedin-cookie" placeholder="Paste li_at cookie value..." class="w-full bg-white border border-[#E5E3DE] rounded-[6px] px-2.5 py-1 text-xs font-mono text-[#1F2328] focus:outline-none shadow-2xs">
-                        <p class="text-[10px] text-[#8C95A0] mt-1">From browser: <span class="font-medium text-[#5B6470]">F12 ➔ Application ➔ Cookies ➔ https://www.linkedin.com ➔ li_at</span>.</p>
+                    <p id="liProfileStatusText" class="text-[11px] text-[#5B6470]">Not connected yet.</p>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button type="button" onclick="startLinkedInLogin()" id="liLoginBtn" class="px-3 py-1.5 rounded-[6px] bg-[#2F6FEB] hover:bg-[#2558BE] text-white text-xs font-medium shadow-2xs transition-colors cursor-pointer">Zaloguj się do LinkedIn</button>
+                        <button type="button" onclick="linkedinLogout()" id="liLogoutBtn" class="px-3 py-1.5 rounded-[6px] bg-white border border-[#E5E3DE] hover:bg-[#F2F1ED] text-[#5B6470] text-xs font-medium transition-colors cursor-pointer">Wyloguj / usuń profil</button>
                     </div>
+                    <p class="text-[10px] text-[#8C95A0]">A Chromium window opens — log in there once (2FA supported). Cookies are stored only in the app's profile folder.</p>
                 </div>
 
                 <div id="settingsFeedback" class="hidden text-xs text-center py-1.5 rounded-[6px] font-medium"></div>

@@ -10,7 +10,7 @@ import requests
 import urllib.request
 import threading
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import datetime
 import company_scrapers
 _SCRAPER_LOCK = threading.Lock()
@@ -1858,6 +1858,283 @@ def scrape_4programmers(browser, deep=False):
     return jobs
 
 
+# ---------------------------------------------------------------------------
+# Dedicated LinkedIn app profile
+# ---------------------------------------------------------------------------
+# Automation must NOT reuse the user's live Brave/Chrome session: sharing one
+# `li_at` between a real browser and headless Chromium makes LinkedIn treat the
+# second client as session hijacking and logs the user out everywhere. Instead
+# the app keeps its own persistent Chromium profile, logged in once by the user.
+LI_PROFILE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "linkedin_profile")
+_LI_PROFILE_LOCK = threading.RLock()
+LI_LOGIN_STATE = {"in_progress": False, "success": False, "message": ""}
+
+_LI_PROFILE_LAUNCH_ARGS = [
+    '--disable-blink-features=AutomationControlled',
+    '--no-sandbox',
+    '--disable-infobars',
+    '--disable-dev-shm-usage',
+]
+
+
+def linkedin_profile_exists() -> bool:
+    try:
+        return os.path.isdir(LI_PROFILE_DIR) and bool(os.listdir(LI_PROFILE_DIR))
+    except Exception:
+        return False
+
+
+def is_linkedin_profile_logged_in() -> bool:
+    """True only when the dedicated profile exists and was marked logged in."""
+    import database
+    flagged = database.get_setting('linkedin_profile_logged_in', 'false') == 'true'
+    return bool(flagged and linkedin_profile_exists())
+
+
+def get_linkedin_profile_status() -> Dict[str, Any]:
+    """Status shaped like the old cookie status so the existing UI can render it."""
+    import database
+    exists = linkedin_profile_exists()
+    flagged = database.get_setting('linkedin_profile_logged_in', 'false') == 'true'
+    logged_in = bool(exists and flagged)
+    return {
+        "configured": bool(exists),
+        "valid": logged_in,
+        "expired": bool(exists and not logged_in),
+        "using_profile": True,
+        "login_in_progress": bool(LI_LOGIN_STATE.get("in_progress")),
+        "message": LI_LOGIN_STATE.get("message", ""),
+        "checked_at": time.time(),
+    }
+
+
+def _launch_linkedin_profile(p, headless: bool = True):
+    os.makedirs(LI_PROFILE_DIR, exist_ok=True)
+    return p.chromium.launch_persistent_context(
+        user_data_dir=LI_PROFILE_DIR,
+        headless=headless,
+        args=list(_LI_PROFILE_LAUNCH_ARGS),
+        viewport={"width": 1280, "height": 900},
+        locale="pl-PL",
+    )
+
+
+@contextmanager
+def _linkedin_profile_session(p, headless: bool = True):
+    """Open the persistent app profile; only one caller may use it at a time."""
+    if not _LI_PROFILE_LOCK.acquire(blocking=False):
+        raise RuntimeError("LinkedIn app profile is busy (login or another scan is using it)")
+    ctx = None
+    try:
+        ctx = _launch_linkedin_profile(p, headless=headless)
+        yield ctx
+    finally:
+        if ctx is not None:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+        _LI_PROFILE_LOCK.release()
+
+
+def _safe_close(obj):
+    try:
+        if obj is not None:
+            obj.close()
+    except Exception as e:
+        logger.debug(f"close failed (ignored): {e}")
+
+
+_LI_PROFILE_CHECK_SCRIPT = r'''
+import json, sys
+result = {"ok": False}
+try:
+    from playwright.sync_api import sync_playwright
+    profile = sys.argv[1]
+    with sync_playwright() as p:
+        ctx = p.chromium.launch_persistent_context(
+            user_data_dir=profile,
+            headless=True,
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-infobars",
+                "--disable-dev-shm-usage",
+            ],
+            viewport={"width": 1280, "height": 900},
+            locale="pl-PL",
+        )
+        try:
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded", timeout=15000)
+            page.wait_for_timeout(1200)
+            url = (page.url or "").lower()
+            result["ok"] = ("/feed" in url) and not any(
+                x in url for x in ["/login", "/authwall", "/signup", "/checkpoint"]
+            )
+        finally:
+            ctx.close()
+except Exception as exc:
+    result["error"] = str(exc)[:300]
+print(json.dumps(result))
+'''
+
+
+def _run_profile_login_check(timeout: int = 90):
+    """Run the login check in a killable child process so a hung driver can't lock the app."""
+    import subprocess
+    import sys as _sys
+    proc = subprocess.Popen(
+        [_sys.executable, "-c", _LI_PROFILE_CHECK_SCRIPT, LI_PROFILE_DIR],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        logger.warning("LinkedIn profile check timed out; force-killing the browser processes.")
+        for child_pid, _name in _iter_descendant_processes(proc.pid):
+            _terminate_process(child_pid)
+        _terminate_process(proc.pid)
+        try:
+            proc.communicate(timeout=10)
+        except Exception:
+            pass
+        return None
+    for line in reversed((out or "").strip().splitlines()):
+        try:
+            payload = json.loads(line)
+        except Exception:
+            continue
+        if "ok" in payload:
+            if payload.get("error"):
+                logger.debug(f"LinkedIn profile check error: {payload['error']}")
+            return bool(payload.get("ok"))
+    return None
+
+
+def check_linkedin_profile_login() -> bool:
+    """Verify the persistent profile is logged in by opening /feed headlessly."""
+    import database
+    if not linkedin_profile_exists():
+        database.set_setting('linkedin_profile_logged_in', 'false')
+        return False
+    if not _LI_PROFILE_LOCK.acquire(blocking=False):
+        # Busy (scan/login running) — trust the stored flag rather than queueing.
+        return database.get_setting('linkedin_profile_logged_in', 'false') == 'true'
+    try:
+        result = _run_profile_login_check(timeout=90)
+        if result is None:
+            return database.get_setting('linkedin_profile_logged_in', 'false') == 'true'
+        database.set_setting('linkedin_profile_logged_in', 'true' if result else 'false')
+        return result
+    finally:
+        _LI_PROFILE_LOCK.release()
+
+
+def start_linkedin_login() -> Dict[str, Any]:
+    """Open a visible Chromium window using the app profile so the user can log in.
+
+    The login runs in a background thread and closes automatically once /feed is
+    reached (or after 10 minutes). Cookies stay in the app's own profile dir, so
+    the user's regular browser session is never touched.
+    """
+    if LI_LOGIN_STATE.get("in_progress"):
+        return {"started": False, "reason": "in_progress", "message": "Login is already in progress."}
+    if not _LI_PROFILE_LOCK.acquire(blocking=False):
+        return {"started": False, "reason": "busy", "message": "A scan or another login is using the LinkedIn profile."}
+    LI_LOGIN_STATE.update(in_progress=True, success=False, message="Opening LinkedIn login window...")
+
+    def worker():
+        import database
+        p = None
+        ctx = None
+        success = False
+        try:
+            p = sync_playwright().start()
+            ctx = _launch_linkedin_profile(p, headless=False)
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            LI_LOGIN_STATE["message"] = "Log in to LinkedIn in the opened window..."
+            try:
+                page.goto("https://www.linkedin.com/login", wait_until="domcontentloaded", timeout=25000)
+            except Exception:
+                pass
+            deadline = time.time() + 600
+            while time.time() < deadline:
+                try:
+                    if page.is_closed():
+                        LI_LOGIN_STATE["message"] = "Login window closed. Checking the profile..."
+                        break
+                    page.wait_for_timeout(1500)
+                    cookies = ctx.cookies("https://www.linkedin.com")
+                except Exception:
+                    break
+                has_li = any(c.get("name") == "li_at" and c.get("value") for c in cookies)
+                url = (page.url or "").lower()
+                if has_li and not any(x in url for x in ['/login', '/authwall', '/signup', '/checkpoint']):
+                    try:
+                        page.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded", timeout=15000)
+                        page.wait_for_timeout(1500)
+                        if '/feed' in (page.url or "").lower():
+                            success = True
+                            LI_LOGIN_STATE["message"] = "Logged in. Saving profile..."
+                            page.wait_for_timeout(2500)
+                            break
+                    except Exception:
+                        pass
+                LI_LOGIN_STATE["message"] = "Waiting for you to finish logging in..."
+            if not success:
+                LI_LOGIN_STATE["message"] = "Login window closed or timed out."
+        except Exception as e:
+            LI_LOGIN_STATE["message"] = f"Login error: {e}"
+        finally:
+            _safe_close(ctx)
+            try:
+                if p is not None:
+                    p.stop()
+            except Exception:
+                pass
+            final_ok = success
+            if not success:
+                # The window may have been closed right after a successful login;
+                # verify the saved profile before reporting failure.
+                try:
+                    verified = _run_profile_login_check(timeout=60)
+                except Exception:
+                    verified = None
+                if verified:
+                    final_ok = True
+                    LI_LOGIN_STATE["message"] = "Logged in. Profile saved."
+            try:
+                database.set_setting('linkedin_profile_logged_in', 'true' if final_ok else 'false')
+            except Exception:
+                pass
+            LI_LOGIN_STATE["success"] = final_ok
+            LI_LOGIN_STATE["in_progress"] = False
+            _LI_PROFILE_LOCK.release()
+
+    threading.Thread(target=worker, name="linkedin-login", daemon=True).start()
+    return {"started": True, "message": "Login window opened."}
+
+
+def reset_linkedin_profile() -> Dict[str, Any]:
+    """Sign the app out by deleting its dedicated profile (never the user's browser)."""
+    if LI_LOGIN_STATE.get("in_progress"):
+        return {"ok": False, "message": "Cannot reset while login is in progress."}
+    if not _LI_PROFILE_LOCK.acquire(blocking=False):
+        return {"ok": False, "message": "Cannot reset while a scan is using the profile."}
+    try:
+        import shutil
+        import database
+        if os.path.isdir(LI_PROFILE_DIR):
+            shutil.rmtree(LI_PROFILE_DIR, ignore_errors=True)
+        database.set_setting('linkedin_profile_logged_in', 'false')
+        return {"ok": True, "message": "LinkedIn app profile removed."}
+    finally:
+        _LI_PROFILE_LOCK.release()
+
+
 def _get_linkedin_playwright_session(li_at: str) -> tuple[str, list]:
     """Builds User-Agent and full LinkedIn cookie list (li_at + synced Brave session cookies) for Playwright."""
     import database
@@ -1883,32 +2160,17 @@ def _get_linkedin_playwright_session(li_at: str) -> tuple[str, list]:
     return ua, cookies
 
 
-def is_linkedin_cookie_valid(cookie_val: str) -> bool:
+def is_linkedin_cookie_valid(cookie_val: str = "") -> bool:
+    """Deprecated: LinkedIn auth now uses the dedicated app profile.
+
+    Kept for callers that still pass a cookie value; the argument is ignored so
+    the user's real browser session is never touched.
     """
-    Verifies LinkedIn li_at cookie using Playwright with the synced browser User-Agent & session cookies
-    (never via bare python-requests, which triggers LinkedIn anti-hijacking and invalidates the user's session).
-    """
-    if not cookie_val:
-        return False
     try:
-        ua, cookies = _get_linkedin_playwright_session(cookie_val)
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=['--disable-blink-features=AutomationControlled', '--no-sandbox', '--disable-dev-shm-usage']
-            )
-            try:
-                ctx = browser.new_context(user_agent=ua, viewport={"width": 1280, "height": 900})
-                ctx.add_cookies(cookies)
-                pg = ctx.new_page()
-                pg.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded", timeout=12000)
-                pg.wait_for_timeout(1200)
-                final_url = (pg.url or "").lower()
-                return ('/feed' in final_url) and not any(x in final_url for x in ['/login', '/authwall', '/signup', '/checkpoint'])
-            finally:
-                browser.close()
-    except Exception as e:
-        logger.debug(f"Playwright cookie check failed: {e}")
+        import database
+        flagged = database.get_setting('linkedin_profile_logged_in', 'false') == 'true'
+        return bool(flagged and linkedin_profile_exists())
+    except Exception:
         return False
 
 
@@ -2828,12 +3090,13 @@ def scrape_qaboard(browser, deep=False):
 # LinkedIn Recruiter Feed Posts Scraper (urn:li:activity:... from last 24h)
 # ==============================================================================
 
-def fetch_single_linkedin_post(post_url: str, force_accept: bool = False) -> Optional[Dict[str, Any]]:
+def fetch_single_linkedin_post(post_url: str, force_accept: bool = False,
+                               profile_ctx=None) -> Optional[Dict[str, Any]]:
     """
     Fetches a single LinkedIn feed post (e.g. https://www.linkedin.com/feed/update/urn:li:activity:...,
     https://www.linkedin.com/posts/..., or https://lnkd.in/...)
-    using public guest HTML / meta tags (with optional li_at cookie if configured),
-    decodes the exact Snowflake timestamp, and evaluates Manual QA criteria.
+    Guest HTML first; if behind an authwall, reuses the dedicated app profile
+    (`profile_ctx` when already open, otherwise a short-lived headless session).
     """
     import database
     headers = {
@@ -2864,8 +3127,6 @@ def fetch_single_linkedin_post(post_url: str, force_accept: bool = False) -> Opt
         else f"https://www.linkedin.com/feed/update/{urn}/"
     )
     pub_dt_str, hours_ago = parsers.decode_linkedin_activity_timestamp(urn)
-
-    li_at = database.get_setting('linkedin_cookie_li_at', '').strip()
 
     post_text = ""
     author_name = ""
@@ -2944,38 +3205,43 @@ def fetch_single_linkedin_post(post_url: str, force_accept: bool = False) -> Opt
         except Exception as e:
             logger.warning(f"Guest fetch for LinkedIn post {target_url} failed: {e}")
 
-    # Fallback to Playwright with full synced LinkedIn session cookies if guest page was behind authwall
-    if not post_text and li_at and database.get_setting('linkedin_cookie_expired_flag', 'false') != 'true':
+    # Fallback: reuse the dedicated app profile when the guest page was behind an authwall.
+    if not post_text and is_linkedin_profile_logged_in():
+        def _parse_with_page(pg):
+            nonlocal post_text, author_name, author_headline
+            pg.goto(canonical_url, wait_until="domcontentloaded", timeout=15000)
+            pg.wait_for_timeout(2000)
+            soup_pw = BeautifulSoup(pg.content(), 'html.parser')
+            body_node = (
+                soup_pw.find('div', class_=lambda c: c and ('update-components-text' in str(c) or 'feed-shared-update-v2__description' in str(c)))
+                or soup_pw.find('article')
+            )
+            if body_node:
+                post_text = body_node.get_text(separator='\n', strip=True)
+            actor_el = soup_pw.find('span', class_=lambda c: c and 'update-components-actor__title' in str(c))
+            if actor_el:
+                author_name = actor_el.get_text(strip=True)[:60]
+            sub_el = soup_pw.find('span', class_=lambda c: c and 'update-components-actor__description' in str(c))
+            if sub_el:
+                author_headline = sub_el.get_text(strip=True)[:120]
+
         try:
-            ua, cookies = _get_linkedin_playwright_session(li_at)
-            with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True, args=['--disable-blink-features=AutomationControlled', '--no-sandbox'])
+            if profile_ctx is not None:
+                pg = profile_ctx.new_page()
                 try:
-                    ctx = browser.new_context(
-                        user_agent=ua,
-                        viewport={"width": 1280, "height": 900}
-                    )
-                    ctx.add_cookies(cookies)
-                    pg = ctx.new_page()
-                    pg.goto(canonical_url, wait_until="domcontentloaded", timeout=15000)
-                    pg.wait_for_timeout(2000)
-                    soup = BeautifulSoup(pg.content(), 'html.parser')
-                    body_node = (
-                        soup.find('div', class_=lambda c: c and ('update-components-text' in str(c) or 'feed-shared-update-v2__description' in str(c)))
-                        or soup.find('article')
-                    )
-                    if body_node:
-                        post_text = body_node.get_text(separator='\n', strip=True)
-                    actor_el = soup.find('span', class_=lambda c: c and 'update-components-actor__title' in str(c))
-                    if actor_el:
-                        author_name = actor_el.get_text(strip=True)[:60]
-                    sub_el = soup.find('span', class_=lambda c: c and 'update-components-actor__description' in str(c))
-                    if sub_el:
-                        author_headline = sub_el.get_text(strip=True)[:120]
+                    _parse_with_page(pg)
                 finally:
-                    browser.close()
+                    _safe_close(pg)
+            else:
+                with _safe_scan_browser() as p:
+                    with _linkedin_profile_session(p, headless=True) as ctx:
+                        pg = ctx.new_page()
+                        try:
+                            _parse_with_page(pg)
+                        finally:
+                            _safe_close(pg)
         except Exception as e_pw:
-            logger.warning(f"Playwright fetch for LinkedIn post {canonical_url} failed: {e_pw}")
+            logger.warning(f"Profile fetch for LinkedIn post {canonical_url} failed: {e_pw}")
 
     if not post_text and not force_accept:
         return None
@@ -3044,9 +3310,9 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
         SCRAPER_STATE["start_time"] = time.time()
         _mark_scan_start()
 
-        li_at = database.get_setting('linkedin_cookie_li_at', '').strip()
-        cookie_expired = bool(li_at and database.get_setting('linkedin_cookie_expired_flag', 'false') == 'true')
-        valid_cookie = bool(li_at) and not cookie_expired
+        profile_logged_in = is_linkedin_profile_logged_in()
+        cookie_used = profile_logged_in
+        cookie_expired = bool(linkedin_profile_exists() and not profile_logged_in)
 
         matched_posts = []
         seen_urns = set()
@@ -3059,26 +3325,27 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
             f'https://www.linkedin.com/search/results/content/?keywords={quote_plus("(\"tester\" OR \"qa\") AND (\"gdańsk\" OR \"gdynia\" OR \"trójmiasto\" OR \"zdalnie\") AND (\"szukam\" OR \"szukamy\" OR \"rekrutacja\" OR \"widełki\")")}&datePosted={quote_plus(date_filter)}&sortBy=%22date_posted%22',
         ]
 
-        with _safe_scan_browser() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    '--disable-blink-features=AutomationControlled',
-                    '--no-sandbox',
-                    '--disable-infobars',
-                    '--disable-dev-shm-usage',
-                ]
-            )
+        with _safe_scan_browser() as p, ExitStack() as stack:
+            browser = None
+            ctx = None
+            if profile_logged_in:
+                try:
+                    ctx = stack.enter_context(_linkedin_profile_session(p, headless=True))
+                    logger.info(f"Scanning LinkedIn Content Search with dedicated app profile (last {hours}h)...")
+                except Exception as e_profile:
+                    logger.warning(f"Could not open LinkedIn app profile: {e_profile}")
+                    profile_logged_in = False
+                    ctx = None
+            if ctx is None:
+                browser = p.chromium.launch(
+                    headless=True,
+                    args=list(_LI_PROFILE_LAUNCH_ARGS),
+                )
+                stack.callback(_safe_close, browser)
+            cookie_used = bool(profile_logged_in)
             try:
-                # 1. Authenticated LinkedIn Content Search (if li_at cookie is configured and not flagged expired)
-                if valid_cookie:
-                    logger.info(f"Scanning LinkedIn Content Search with synced Brave session (last {hours}h)...")
-                    ua, cookies = _get_linkedin_playwright_session(li_at)
-                    ctx = browser.new_context(
-                        user_agent=ua,
-                        viewport={"width": 1280, "height": 900}
-                    )
-                    ctx.add_cookies(cookies)
+                # 1. Authenticated LinkedIn Content Search (dedicated app profile only)
+                if profile_logged_in and ctx is not None:
                     page = ctx.new_page()
                     try:
                         for q_idx, q_url in enumerate(content_queries):
@@ -3090,12 +3357,13 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
                                 page.wait_for_timeout(2000)
                                 cur_u = (page.url or "").lower()
                                 if any(x in cur_u for x in ['/login', '/authwall', '/signup', '/checkpoint']):
-                                    logger.warning(f"LinkedIn Content Search redirected to {cur_u} — marking li_at as expired.")
-                                    valid_cookie = False
+                                    logger.warning(f"LinkedIn Content Search redirected to {cur_u} — app profile session is no longer valid.")
+                                    profile_logged_in = False
                                     cookie_expired = True
-                                    database.set_setting('linkedin_cookie_expired_flag', 'true')
+                                    cookie_used = False
+                                    database.set_setting('linkedin_profile_logged_in', 'false')
                                     break
-                                database.set_setting('linkedin_cookie_expired_flag', 'false')
+                                database.set_setting('linkedin_profile_logged_in', 'true')
                                 dismiss_cookie_consent(page)
 
                                 # Scroll to load recent posts
@@ -3184,10 +3452,9 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
                             except Exception as e_q:
                                 logger.warning(f"Error on LinkedIn content query {q_idx + 1}: {e_q}")
                     finally:
-                        page.close()
-                        ctx.close()
+                        _safe_close(page)
 
-                # 2. Public Search Discovery Fallback / Supplement (works even without li_at cookie)
+                # 2. Public Search Discovery Fallback / Supplement (works even without a profile session)
                 from urllib.parse import unquote
                 SCRAPER_STATE["portal_index"] = 2
                 update_progress("LI Posts", "Public Post Discovery...", "Checking indexed LinkedIn activity posts...")
@@ -3201,10 +3468,15 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
                     'site:linkedin.com/feed/update/urn:li:activity "testera manualnego" OR "tester manualny"',
                 ]
                 discovered_urls = []
-                pub_ctx = browser.new_context(
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-                    viewport={"width": 1280, "height": 900}
-                )
+                if ctx is not None:
+                    pub_ctx = ctx
+                    close_pub_ctx = False
+                else:
+                    pub_ctx = browser.new_context(
+                        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+                        viewport={"width": 1280, "height": 900}
+                    )
+                    close_pub_ctx = True
                 pub_page = pub_ctx.new_page()
                 try:
                     for pq_idx, pq in enumerate(pub_queries):
@@ -3227,14 +3499,15 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
                         except Exception as e_pub:
                             logger.debug(f"Public post search fallback warning: {e_pub}")
                 finally:
-                    pub_page.close()
-                    pub_ctx.close()
+                    _safe_close(pub_page)
+                    if close_pub_ctx:
+                        _safe_close(pub_ctx)
 
                 for urn, p_url in discovered_urls[:25]:
                     if is_stop_requested():
                         break
                     record_scanned("LI Posts", p_url)
-                    res = fetch_single_linkedin_post(p_url, force_accept=False)
+                    res = fetch_single_linkedin_post(p_url, force_accept=False, profile_ctx=ctx)
                     if res and res.get('accepted'):
                         matched_posts.append(res)
                         record_accepted("LI Posts", f"{res.get('extracted_role')} @ {res.get('author_name')}")
@@ -3245,10 +3518,8 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
                         else:
                             record_rejected_other("LI Posts", urn, reason)
             finally:
-                try:
-                    browser.close()
-                except Exception as e:
-                    logger.warning(f"browser.close() failed (ignored): {e}")
+                # browser / profile context are closed by the ExitStack above
+                pass
 
         cancelled = is_stop_requested()
         SCRAPER_STATE["cancelled"] = cancelled
@@ -3260,8 +3531,9 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
         return {
             "posts": matched_posts,
             "metrics": dict(METRICS),
-            "cookie_used": valid_cookie,
-            "cookie_expired": cookie_expired,
+            "cookie_used": bool(cookie_used),
+            "cookie_expired": bool(cookie_expired),
+            "profile_logged_in": bool(profile_logged_in),
             "cancelled": cancelled,
             "watchdog_aborted": watchdog_aborted
         }

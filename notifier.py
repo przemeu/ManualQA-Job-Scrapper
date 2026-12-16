@@ -120,7 +120,7 @@ def notify_new_jobs(new_jobs: list):
 
 
 def notify_linkedin_cookie_expired():
-    """Send a one-shot alert (Desktop / Telegram) when LinkedIn li_at cookie expires."""
+    """Send a one-shot alert (Desktop / Telegram) when the app's LinkedIn profile is signed out."""
     settings = database.get_all_settings()
     desktop_enabled = settings.get('desktop_notifications', 'true').lower() == 'true'
     telegram_enabled = settings.get('telegram_notifications', 'false').lower() == 'true'
@@ -129,15 +129,15 @@ def notify_linkedin_cookie_expired():
 
     if desktop_enabled:
         send_desktop_notification(
-            "⚠️ LinkedIn Cookie (li_at) Expired",
-            "Open LinkedIn in Brave (or update li_at in Settings) to resume Recruiter Posts & authenticated scans."
+            "⚠️ LinkedIn app session needs sign-in",
+            "Open the app's Settings → LinkedIn and click 'Log in' to resume Recruiter Posts & authenticated scans."
         )
 
     if telegram_enabled and tg_token and tg_chat_id:
         text = (
-            "⚠️ <b>Ciasteczko LinkedIn (<code>li_at</code>) wygasło!</b>\n\n"
+            "⚠️ <b>Sesja LinkedIn w aplikacji wygasła!</b>\n\n"
             "Skanowanie Recruiter Posts oraz zalogowany skan LinkedIn są wstrzymane.\n"
-            "Otwórz LinkedIn w Brave (rozszerzenie zsynchronizuje nowe <code>li_at</code>) lub wklej je w Settings."
+            "Wejdź w Settings → LinkedIn w aplikacji i kliknij „Zaloguj się”, aby odnowić sesję."
         )
         try:
             requests.post(

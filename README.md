@@ -82,7 +82,7 @@ Stages: **To Apply → Applied → Recruiter Screen → Tech Interview → Offer
 - **Stuck-scan watchdog** — if a scan makes no progress for 5 minutes (or exceeds 60 minutes), the app force-restarts the Playwright driver so a hung browser call cannot block all future scans.
 - Windows is kept awake while auto-scan is enabled (display sleep still allowed).
 - **Windows toast notifications** and optional **Telegram bot alerts**.
-- LinkedIn cookie-expiry warnings, with a helper extension for automatic `li_at` synchronization.
+- LinkedIn session alerts, with a **dedicated app browser profile** (logged in once) that never touches your regular browser session.
 
 ### Export & UI
 
@@ -104,7 +104,8 @@ Aplikowanie/
 ├── notifier.py                # Desktop and Telegram notifications
 ├── static/index.html          # Full frontend (Tailwind CDN + vanilla JS)
 ├── extensions/
-│   └── linkedin-cookie-sync/  # Browser extension syncing LinkedIn li_at cookie
+│   └── linkedin-cookie-sync/  # Legacy (deprecated) li_at sync extension
+├── linkedin_profile/          # Dedicated LinkedIn Chromium profile (not committed)
 ├── requirements.txt
 ├── Run_QA_Scraper.bat         # Windows launcher
 ├── jobs.db                    # Local database (not committed)
@@ -194,7 +195,7 @@ Open **Settings** in the top bar to configure:
 - **Auto-scan** — on/off and interval in minutes.
 - **Desktop notifications** — Windows toasts.
 - **Telegram notifications** — bot token, chat ID, and a test message button.
-- **LinkedIn cookie (`li_at`)** — required for logged-in LinkedIn scans and recruiter posts.
+- **LinkedIn app profile** — log in once in the app's own Chromium profile; required for authenticated LinkedIn search and recruiter posts.
 - **Match keywords** — positive and negative keywords used by the match score.
 - **Tax/ZUS settings** — used for the “na rękę” salary estimate.
 - **Follow-up threshold** — number of days before an application is considered stale.
@@ -206,12 +207,23 @@ Open **Settings** in the top bar to configure:
 3. Paste both into Settings.
 4. Click **Test Alert**, then enable Telegram notifications.
 
-### LinkedIn cookie setup
+### LinkedIn app profile setup
 
-1. Log in to LinkedIn in your browser.
-2. Copy the `li_at` cookie value.
-3. Paste it into Settings → LinkedIn.
-4. Optionally install the `extensions/linkedin-cookie-sync` extension (Chrome/Brave, Developer mode → Load unpacked) to sync the cookie automatically to `127.0.0.1:8000`.
+The scraper does **not** reuse your everyday browser session. Sharing one `li_at`
+cookie between a real browser and automation makes LinkedIn treat the second
+client as session hijacking and logs you out — so the app keeps its **own**
+persistent Chromium profile in `linkedin_profile/`.
+
+1. Open **Settings → LinkedIn** and click **Zaloguj się do LinkedIn**.
+2. A separate Chromium window opens. Log in there (2FA works normally). It closes
+   automatically once the LinkedIn feed is reached.
+3. The profile is stored locally (git-ignored). **Wyloguj / usuń profil** deletes
+   only the app's profile — your normal browser stays logged in.
+
+The legacy `extensions/linkedin-cookie-sync` extension and the `li_at` cookie
+field are **deprecated**: synced cookies are stored but never reused by
+automation. Public/guest LinkedIn search still works as a fallback when the app
+profile is not logged in.
 
 ---
 
@@ -236,13 +248,16 @@ Open **Settings** in the top bar to configure:
 | GET/POST | `/api/settings` | Read/update settings |
 | POST | `/api/test-notification` | Test Telegram/desktop alerts |
 | GET/POST | `/api/recruiter-posts...` | LinkedIn recruiter posts workflow |
+| POST | `/api/linkedin/login` | Open the app's dedicated LinkedIn login window |
+| GET | `/api/linkedin/profile/status` | Dedicated profile login status |
+| POST | `/api/linkedin/logout` | Remove the app's dedicated LinkedIn profile |
 | POST | `/api/admin/clean-duplicates` | Clean duplicate offers in the database |
 
 ---
 
 ## Data & privacy
 
-`jobs.db` stores your offers, notes, salary expectations, and settings — including the Telegram token and LinkedIn cookie. It is **excluded from Git** via `.gitignore`. Do not share the database or `scraper.log` publicly.
+`jobs.db` stores your offers, notes, salary expectations, and settings — including the Telegram token. It is **excluded from Git** via `.gitignore`. The dedicated LinkedIn profile in `linkedin_profile/` holds live session cookies and is also git-ignored. Do not share the database, the profile folder, or `scraper.log` publicly.
 
 Supported API docs are available at `http://127.0.0.1:8000/docs` while the app is running.
 
@@ -266,7 +281,7 @@ Backups are stored in `backups/` and are not committed to Git.
 ## Notes & troubleshooting
 
 - **Scans return nothing / portals block requests** — job boards change markup and rate-limit often. Check `scraper.log`, use **Portal health**, and update the relevant scraper.
-- **LinkedIn authwall / 429** — refresh the `li_at` cookie in Settings.
+- **LinkedIn authwall / 429** — click **Zaloguj się do LinkedIn** in Settings to refresh the app's dedicated profile (your browser session is unaffected).
 - **No toast notifications** — `windows-toasts` works only on Windows 10/11; notifications must also be enabled in Settings.
 - **Styles or icons missing** — Tailwind and Lucide are loaded from CDNs; check your internet connection.
 - **`jobs.db` is locked** — do not run two app instances against the same database.

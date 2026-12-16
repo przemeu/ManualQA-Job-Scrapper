@@ -19,6 +19,9 @@ jobs.db
 snapshots/
 scan_audit_report.json
 
+# Dedicated LinkedIn automation browser profile (contains session cookies)
+linkedin_profile/
+
 # Local backups and scratch/experimental scripts
 backups/
 scratch/

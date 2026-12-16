@@ -1,9 +1,26 @@
 import html
 import logging
+import re
 import requests
 import database
 
 logger = logging.getLogger(__name__)
+
+_BOT_TOKEN_RE = re.compile(r"(?<!\w)bot\d{6,}:[A-Za-z0-9_-]{20,}|(?<!\w)\d{6,}:[A-Za-z0-9_-]{30,}")
+
+
+def _redact_secrets(text, *secrets):
+    """Strip bot tokens from text before it reaches logs or the UI.
+
+    `requests` exceptions embed the request URL, and the Telegram URL contains
+    the bot token. Logging it verbatim would write a live credential to
+    scraper.log and into error responses.
+    """
+    out = str(text)
+    for secret in secrets:
+        if secret:
+            out = out.replace(str(secret), "***")
+    return _BOT_TOKEN_RE.sub("bot***", out)
 
 def send_desktop_notification(title: str, message: str, url: str = ""):
     """Trigger a native Windows 10/11 toast notification."""
@@ -60,8 +77,9 @@ def send_telegram_notification(token: str, chat_id: str, job: dict) -> tuple[boo
             logger.error(f"Telegram API error: {err_msg}")
             return False, f"Telegram error: {err_msg}"
     except Exception as e:
-        logger.error(f"Failed to connect to Telegram: {e}")
-        return False, f"Network error: {str(e)}"
+        safe_err = _redact_secrets(e, token)
+        logger.error(f"Failed to connect to Telegram: {safe_err}")
+        return False, f"Network error: {safe_err}"
 
 
 def send_telegram_test_message(token: str, chat_id: str) -> tuple[bool, str]:
@@ -83,7 +101,7 @@ def send_telegram_test_message(token: str, chat_id: str) -> tuple[bool, str]:
         else:
             return False, data.get("description", "Telegram error")
     except Exception as e:
-        return False, str(e)
+        return False, _redact_secrets(e, token)
 
 
 def notify_new_jobs(new_jobs: list):
@@ -146,7 +164,7 @@ def notify_linkedin_cookie_expired():
                 timeout=10,
             )
         except Exception as e:
-            logger.error(f"Failed to send Telegram cookie expiry alert: {e}")
+            logger.error(f"Failed to send Telegram cookie expiry alert: {_redact_secrets(e, tg_token)}")
 
 
 def notify_new_recruiter_posts(posts: list):
@@ -195,5 +213,5 @@ def notify_new_recruiter_posts(posts: list):
                     timeout=10,
                 )
             except Exception as e:
-                logger.error(f"Failed to send Telegram recruiter post alert: {e}")
+                logger.error(f"Failed to send Telegram recruiter post alert: {_redact_secrets(e, tg_token)}")
             time.sleep(0.25)

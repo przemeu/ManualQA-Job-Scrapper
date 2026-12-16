@@ -1124,7 +1124,7 @@
                 <div id="snapViewerBody" class="bg-[#F7F6F3] p-4 rounded-[6px] border border-[#E5E3DE] text-xs text-[#1F2328] whitespace-pre-wrap leading-relaxed font-normal max-h-[60vh] overflow-y-auto custom-scrollbar"></div>
             </div>
             <div class="px-5 py-3 bg-[#F7F6F3] border-t border-[#E5E3DE] flex items-center justify-between">
-                <a id="snapViewerOriginalLink" href="#" target="_blank" class="text-xs text-[#2F6FEB] hover:underline font-medium inline-flex items-center gap-1">
+                <a id="snapViewerOriginalLink" href="#" target="_blank" rel="noopener noreferrer" class="text-xs text-[#2F6FEB] hover:underline font-medium inline-flex items-center gap-1">
                     <span>Open Original Portal Offer</span>
                     <i data-lucide="external-link" class="w-3 h-3"></i>
                 </a>
@@ -2008,15 +2008,15 @@
                 // Tech Stack Chips
                 const techList = Array.isArray(job.tech_stack_list) ? job.tech_stack_list : (job.tech_stack ? job.tech_stack.split(',').map(s => s.trim()).filter(Boolean) : []);
                 const techChipsHtml = techList.slice(0, 5).map(tag => `
-                    <button type="button" onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${encodeURIComponent(tag)}'))" class="text-[11px] font-normal px-1.5 py-0.2 rounded-[4px] bg-[#F7F6F3] text-[#5B6470] hover:text-[#1F2328] border border-[#E5E3DE] cursor-pointer transition-colors" title="Filter by ${tag}">
-                        ${tag}
+                    <button type="button" onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${jsArg(tag)}'))" class="text-[11px] font-normal px-1.5 py-0.2 rounded-[4px] bg-[#F7F6F3] text-[#5B6470] hover:text-[#1F2328] border border-[#E5E3DE] cursor-pointer transition-colors" title="Filter by ${escapeHtml(tag)}">
+                        ${escapeHtml(tag)}
                     </button>
                 `).join('');
 
                 // Ghost Job Warning Badge
                 const ghostBadgeHtml = job.is_ghost ? `
-                    <span class="text-[11px] font-medium px-1.5 py-0.2 rounded-[4px] bg-[#FEF8EC] text-[#D98A00] border border-[#FDE5B5] inline-flex items-center gap-1" title="Possible Ghost Job / Repost: ${job.ghost_reason}">
-                        <span>👻 ${job.ghost_reason}</span>
+                    <span class="text-[11px] font-medium px-1.5 py-0.2 rounded-[4px] bg-[#FEF8EC] text-[#D98A00] border border-[#FDE5B5] inline-flex items-center gap-1" title="Possible Ghost Job / Repost: ${escapeHtml(job.ghost_reason)}">
+                        <span>👻 ${escapeHtml(job.ghost_reason)}</span>
                     </span>
                 ` : '';
 
@@ -2024,7 +2024,7 @@
                 const followupBadgeHtml = job.needs_followup ? `
                     <span class="text-[11px] font-medium px-2 py-0.5 rounded-[4px] bg-[#FEF8EC] text-[#D98A00] border border-[#FDE5B5] inline-flex items-center gap-1" title="No stage update for ${job.days_in_stage} days. Consider sending a follow-up message.">
                         <i data-lucide="clock" class="w-3 h-3"></i>
-                        <span>${job.days_in_stage}d in ${job.stage || 'Applied'} · Follow-up?</span>
+                        <span>${job.days_in_stage}d in ${escapeHtml(job.stage || 'Applied')} · Follow-up?</span>
                     </span>
                 ` : '';
 
@@ -2048,8 +2048,8 @@
                     const netText = net ? `~${net.net_monthly.toLocaleString('pl-PL').replace(/\s/g, ' ')} zł netto (${net.contract_type})` : '';
                     const netTooltip = net?.tooltip || '';
                     salaryBlock = `
-                        <div class="money-field text-base font-bold text-[#1F2328] tracking-tight leading-none" title="${netTooltip}">${job.pay}</div>
-                        ${netText ? `<div class="money-field text-xs text-[#5B6470] mt-1 font-normal cursor-help" title="${netTooltip}">${netText}</div>` : ''}
+                        <div class="money-field text-base font-bold text-[#1F2328] tracking-tight leading-none" title="${escapeHtml(netTooltip)}">${escapeHtml(job.pay)}</div>
+                        ${netText ? `<div class="money-field text-xs text-[#5B6470] mt-1 font-normal cursor-help" title="${escapeHtml(netTooltip)}">${escapeHtml(netText)}</div>` : ''}
                     `;
                 }
 
@@ -2166,24 +2166,24 @@
                                 </select>
                                 ${stage === 'Ghosted' ? `<span class="text-[11px] font-medium px-2 py-0.5 rounded-[4px] bg-[#F3F4F6] text-[#5B6470] border border-[#D5D2CB] inline-flex items-center gap-1" title="No response after ${job.days_in_stage} days"><span>👻 Ghosted (${job.days_in_stage}d)</span></span>` : followupBadgeHtml}
                                 ${snapshotBadgeHtml}
-                                ${job.salary_asked ? `<span class="money-field text-[11px] font-medium text-[#1F2328] bg-[#F7F6F3] px-2 py-0.5 rounded-[4px] border border-[#E5E3DE]">Asked: ${job.salary_asked}</span>` : ''}
-                                ${job.interview_date ? `<span class="text-[11px] font-medium text-[#5B6470] bg-[#F7F6F3] px-2 py-0.5 rounded-[4px] border border-[#E5E3DE] flex items-center gap-1"><i data-lucide="calendar" class="w-3 h-3 text-[#8C95A0]"></i>${job.interview_date.replace('T', ' ')}</span>` : ''}
+                                ${job.salary_asked ? `<span class="money-field text-[11px] font-medium text-[#1F2328] bg-[#F7F6F3] px-2 py-0.5 rounded-[4px] border border-[#E5E3DE]">Asked: ${escapeHtml(job.salary_asked)}</span>` : ''}
+                                ${job.interview_date ? `<span class="text-[11px] font-medium text-[#5B6470] bg-[#F7F6F3] px-2 py-0.5 rounded-[4px] border border-[#E5E3DE] flex items-center gap-1"><i data-lucide="calendar" class="w-3 h-3 text-[#8C95A0]"></i>${escapeHtml(job.interview_date.replace('T', ' '))}</span>` : ''}
                             </div>
                         </div>
                         <div id="pipeline-drawer-${job.id}" class="hidden mt-2.5 p-3 bg-[#F7F6F3] rounded-[8px] border border-[#E5E3DE] space-y-2.5 text-xs">
                             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                                 <div class="money-field">
                                     <label class="block font-medium text-[#5B6470] mb-1">Expected / Asked Salary:</label>
-                                    <input type="text" id="salary-input-${job.id}" value="${job.salary_asked || ''}" placeholder="e.g. 15 000 B2B" class="w-full bg-white border border-[#E5E3DE] rounded-[6px] px-2.5 py-1 focus:ring-1 focus:ring-[#2F6FEB] focus:border-[#2F6FEB] focus:outline-none shadow-2xs" />
+                                    <input type="text" id="salary-input-${job.id}" value="${escapeHtml(job.salary_asked || '')}" placeholder="e.g. 15 000 B2B" class="w-full bg-white border border-[#E5E3DE] rounded-[6px] px-2.5 py-1 focus:ring-1 focus:ring-[#2F6FEB] focus:border-[#2F6FEB] focus:outline-none shadow-2xs" />
                                 </div>
                                 <div>
                                     <label class="block font-medium text-[#5B6470] mb-1">Next Interview / Call:</label>
-                                    <input type="datetime-local" id="date-input-${job.id}" value="${job.interview_date || ''}" class="w-full bg-white border border-[#E5E3DE] rounded-[6px] px-2.5 py-1 focus:ring-1 focus:ring-[#2F6FEB] focus:border-[#2F6FEB] focus:outline-none shadow-2xs" />
+                                    <input type="datetime-local" id="date-input-${job.id}" value="${escapeHtml(job.interview_date || '')}" class="w-full bg-white border border-[#E5E3DE] rounded-[6px] px-2.5 py-1 focus:ring-1 focus:ring-[#2F6FEB] focus:border-[#2F6FEB] focus:outline-none shadow-2xs" />
                                 </div>
                             </div>
                             <div>
                                 <label class="block font-medium text-[#5B6470] mb-1">Recruiter Notes / Tasks:</label>
-                                <textarea id="notes-input-${job.id}" rows="2" placeholder="Interview details, task deadline..." class="w-full bg-white border border-[#E5E3DE] rounded-[6px] p-2 focus:ring-1 focus:ring-[#2F6FEB] focus:border-[#2F6FEB] focus:outline-none shadow-2xs">${job.notes || ''}</textarea>
+                                <textarea id="notes-input-${job.id}" rows="2" placeholder="Interview details, task deadline..." class="w-full bg-white border border-[#E5E3DE] rounded-[6px] p-2 focus:ring-1 focus:ring-[#2F6FEB] focus:border-[#2F6FEB] focus:outline-none shadow-2xs">${escapeHtml(job.notes || '')}</textarea>
                             </div>
                             <div class="flex justify-between items-center pt-1">
                                 <span id="save-status-${job.id}" class="text-[11px] text-[#1E9E5A] font-medium hidden">Saved</span>
@@ -2208,14 +2208,14 @@
                             <div class="flex items-center gap-2 flex-wrap">
                                 ${isManualNew ? `<span class="text-[10px] font-semibold px-1.5 py-0.2 rounded-[4px] bg-[#FEF8EC] text-[#D98A00] border border-[#FDE5B5] uppercase">Manual</span>` : ''}
                                 ${freshBadgeHtml}
-                                <a href="${job.url}" target="_blank" class="text-base font-semibold text-[#1F2328] hover:text-[#2F6FEB] transition-colors leading-snug">
-                                    ${job.title}
+                                <a href="${escapeHtml(safeUrl(job.url))}" target="_blank" rel="noopener noreferrer" class="text-base font-semibold text-[#1F2328] hover:text-[#2F6FEB] transition-colors leading-snug">
+                                    ${escapeHtml(job.title)}
                                 </a>
                             </div>
                             <div class="mt-0.5">
                                 ${job.company ? `
-                                    <button onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${encodeURIComponent(job.company)}'))" class="company-blur-target text-sm text-[#5B6470] hover:text-[#1F2328] font-normal hover:underline text-left cursor-pointer" title="Filter by ${job.company}">
-                                        ${job.company}
+                                    <button onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${jsArg(job.company)}'))" class="company-blur-target text-sm text-[#5B6470] hover:text-[#1F2328] font-normal hover:underline text-left cursor-pointer" title="Filter by ${escapeHtml(job.company)}">
+                                        ${escapeHtml(job.company)}
                                     </button>
                                 ` : ''}
                             </div>
@@ -2223,12 +2223,12 @@
                             <!-- One line of plain text separated by ' · ' + colored source badge + Match Score + Tech Stack + Ghost Indicator -->
                             <div class="mt-2 flex items-center gap-2 text-xs text-[#5B6470] flex-wrap leading-none">
                                 <span class="text-[11px] font-medium px-1.5 py-0.5 rounded-[4px] ${sourceBadgeStyle}">
-                                    ${job.source}
+                                    ${escapeHtml(job.source)}
                                 </span>
                                 ${matchBadgeHtml}
                                 <span class="inline-flex items-center gap-1.5">
                                     ${workModeDot}
-                                    <span>${metaTextLine}</span>
+                                    <span>${escapeHtml(metaTextLine)}</span>
                                 </span>
                                 <span class="text-[#8C95A0]">·</span>
                                 <span class="text-[#8C95A0]">${relativeDate}</span>
@@ -2236,7 +2236,7 @@
                                 ${(job.also_on && job.also_on.length > 0) ? `
                                     <span class="text-[#8C95A0]">·</span>
                                     <span class="inline-flex items-center gap-1 flex-wrap text-[10px] px-1.5 py-0.5 rounded-[4px] bg-[#EEF4FE] text-[#2F6FEB] border border-[#D3E2FD]" title="Same offer also found on other portals">
-                                        Also on: ${job.also_on.map(o => `<a href="${escapeHtml(o.url)}" target="_blank" class="underline hover:text-[#1D4ED8] font-medium">${escapeHtml(o.source)}</a>`).join(', ')}
+                                        Also on: ${job.also_on.map(o => `<a href="${escapeHtml(safeUrl(o.url))}" target="_blank" rel="noopener noreferrer" class="underline hover:text-[#1D4ED8] font-medium">${escapeHtml(o.source)}</a>`).join(', ')}
                                     </span>
                                 ` : ''}
                                 ${(job.quick_summary && job.quick_summary.length > 0) ? `
@@ -2342,8 +2342,8 @@
 
                     card.innerHTML = `
                         <div class="flex items-start justify-between gap-1.5">
-                            <a href="${job.url}" target="_blank" class="font-semibold text-[#1F2328] hover:text-[#2F6FEB] line-clamp-2 leading-snug transition-colors" title="${job.title}">
-                                ${job.title}
+                            <a href="${escapeHtml(safeUrl(job.url))}" rel="noopener noreferrer" target="_blank" class="font-semibold text-[#1F2328] hover:text-[#2F6FEB] line-clamp-2 leading-snug transition-colors" title="${escapeHtml(job.title)}">
+                                ${escapeHtml(job.title)}
                             </a>
                             <div class="flex items-center gap-0.5 flex-shrink-0">
                                 ${!isRejected ? `
@@ -2362,24 +2362,24 @@
 
                         <div class="flex items-center gap-1.5 flex-wrap">
                             ${job.company ? `
-                                <button type="button" onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${encodeURIComponent(job.company)}'))" class="company-blur-target text-[#5B6470] hover:text-[#1F2328] font-normal hover:underline text-[11px] truncate max-w-[170px] text-left cursor-pointer">
-                                    ${job.company}
+                                <button type="button" onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${jsArg(job.company)}'))" class="company-blur-target text-[#5B6470] hover:text-[#1F2328] font-normal hover:underline text-[11px] truncate max-w-[170px] text-left cursor-pointer">
+                                    ${escapeHtml(job.company)}
                                 </button>
                             ` : ''}
-                            <span class="text-[10px] font-medium px-1.5 py-0.2 rounded-[4px] ${sourceBadgeStyle}">${job.source}</span>
+                            <span class="text-[10px] font-medium px-1.5 py-0.2 rounded-[4px] ${sourceBadgeStyle}">${escapeHtml(job.source)}</span>
                             ${matchBadgeHtml}
-                            ${job.city ? `<span class="text-[10px] text-[#5B6470]">${job.city}</span>` : ''}
+                            ${job.city ? `<span class="text-[10px] text-[#5B6470]">${escapeHtml(job.city)}</span>` : ''}
                         </div>
 
                         <div class="space-y-1 text-[11px]">
                             ${hasValidSalary(job.pay) ? `
-                                <div class="money-field font-semibold text-[#1F2328]">${job.pay}</div>
+                                <div class="money-field font-semibold text-[#1F2328]">${escapeHtml(job.pay)}</div>
                             ` : ''}
-                            ${job.salary_asked ? `<div class="money-field font-medium text-[#2F6FEB]">Asked: ${job.salary_asked}</div>` : ''}
-                            ${job.interview_date ? `<div class="font-medium text-[#5B6470] flex items-center gap-1"><i data-lucide="calendar" class="w-3 h-3 text-[#8C95A0]"></i>${job.interview_date.replace('T', ' ')}</div>` : ''}
+                            ${job.salary_asked ? `<div class="money-field font-medium text-[#2F6FEB]">Asked: ${escapeHtml(job.salary_asked)}</div>` : ''}
+                            ${job.interview_date ? `<div class="font-medium text-[#5B6470] flex items-center gap-1"><i data-lucide="calendar" class="w-3 h-3 text-[#8C95A0]"></i>${escapeHtml(job.interview_date.replace('T', ' '))}</div>` : ''}
                             ${stageTimerBadgeHtml}
-                            ${(job.tech_stack_list && job.tech_stack_list.length) ? `<div class="flex flex-wrap gap-1 pt-0.5">${job.tech_stack_list.slice(0, 3).map(t => `<span class="text-[10px] px-1.5 py-0.1 rounded-[3px] bg-[#F7F6F3] text-[#5B6470] border border-[#E5E3DE]">${t}</span>`).join('')}</div>` : ''}
-                            ${job.notes ? `<div class="text-[11px] text-[#5B6470] bg-[#F7F6F3] p-1.5 rounded-[4px] border border-[#E5E3DE] line-clamp-3">${job.notes}</div>` : ''}
+                            ${(job.tech_stack_list && job.tech_stack_list.length) ? `<div class="flex flex-wrap gap-1 pt-0.5">${job.tech_stack_list.slice(0, 3).map(t => `<span class="text-[10px] px-1.5 py-0.1 rounded-[3px] bg-[#F7F6F3] text-[#5B6470] border border-[#E5E3DE]">${escapeHtml(t)}</span>`).join('')}</div>` : ''}
+                            ${job.notes ? `<div class="text-[11px] text-[#5B6470] bg-[#F7F6F3] p-1.5 rounded-[4px] border border-[#E5E3DE] line-clamp-3">${escapeHtml(job.notes)}</div>` : ''}
                         </div>
 
                         <div class="pt-1 border-t border-[#E5E3DE] flex items-center justify-between text-[11px]">
@@ -2626,15 +2626,15 @@
 
                 let labelHtml = '';
                 if (entry.event_type === 'STAGE_CHANGE') {
-                    labelHtml = `Stage: <span class="text-[#8C95A0]">${entry.old_value || 'To Apply'}</span> ➔ <strong class="text-[#2F6FEB]">${entry.new_value}</strong> ${deltaText}`;
+                    labelHtml = `Stage: <span class="text-[#8C95A0]">${escapeHtml(entry.old_value || 'To Apply')}</span> ➔ <strong class="text-[#2F6FEB]">${escapeHtml(entry.new_value)}</strong> ${deltaText}`;
                 } else if (entry.event_type === 'STATUS_CHANGE') {
-                    labelHtml = `Status: <span class="text-[#8C95A0]">${entry.old_value || 'NEW'}</span> ➔ <strong class="text-[#1E9E5A]">${entry.new_value}</strong> ${deltaText}`;
+                    labelHtml = `Status: <span class="text-[#8C95A0]">${escapeHtml(entry.old_value || 'NEW')}</span> ➔ <strong class="text-[#1E9E5A]">${escapeHtml(entry.new_value)}</strong> ${deltaText}`;
                 } else if (entry.event_type === 'SNAPSHOT_SAVED') {
                     labelHtml = `<span class="text-[#1E9E5A] font-medium">Offline description snapshot saved</span>`;
                 } else if (entry.event_type === 'NOTE_UPDATED') {
-                    labelHtml = `Notes updated: <span class="italic text-[#8C95A0]">${entry.new_value}</span>`;
+                    labelHtml = `Notes updated: <span class="italic text-[#8C95A0]">${escapeHtml(entry.new_value)}</span>`;
                 } else {
-                    labelHtml = `${entry.event_type}: ${entry.new_value}`;
+                    labelHtml = `${escapeHtml(entry.event_type)}: ${escapeHtml(entry.new_value)}`;
                 }
 
                 return `
@@ -2652,7 +2652,7 @@
 
             document.getElementById('modalJobId').value = job.id;
             document.getElementById('modalJobTitle').innerText = job.title;
-            document.getElementById('modalJobCompany').innerHTML = job.company ? `<button type="button" onclick="closeJobDetailsModal(); filterByCompany(decodeURIComponent('${encodeURIComponent(job.company)}'))" class="hover:text-[#2F6FEB] hover:underline font-medium text-[#1F2328] cursor-pointer inline-flex items-center gap-1">${job.company}</button> · <span class="text-[#8C95A0]">${job.source}</span>` : job.source;
+            document.getElementById('modalJobCompany').innerHTML = job.company ? `<button type="button" onclick="closeJobDetailsModal(); filterByCompany(decodeURIComponent('${jsArg(job.company)}'))" class="hover:text-[#2F6FEB] hover:underline font-medium text-[#1F2328] cursor-pointer inline-flex items-center gap-1">${escapeHtml(job.company)}</button> · <span class="text-[#8C95A0]">${escapeHtml(job.source)}</span>` : job.source;
             document.getElementById('modalJobStage').value = job.stage || 'Applied';
             document.getElementById('modalJobSalary').value = job.salary_asked || '';
             document.getElementById('modalJobDate').value = job.interview_date || '';
@@ -2757,7 +2757,7 @@
                 if (tags.length > 0) {
                     skillsRow.classList.remove('hidden');
                     skillsRow.innerHTML = `<span class="text-[11px] font-semibold text-[#5B6470] mr-1">Required Stack:</span>` +
-                        tags.map(t => `<span class="text-[11px] px-2 py-0.5 rounded-[4px] bg-[#F7F6F3] text-[#1F2328] border border-[#E5E3DE] font-medium">${t}</span>`).join('');
+                        tags.map(t => `<span class="text-[11px] px-2 py-0.5 rounded-[4px] bg-[#F7F6F3] text-[#1F2328] border border-[#E5E3DE] font-medium">${escapeHtml(t)}</span>`).join('');
                 } else {
                     skillsRow.classList.add('hidden');
                     skillsRow.innerHTML = '';
@@ -2782,7 +2782,7 @@
             if (hasValidSalary(job.pay)) metaParts.push(job.pay);
             document.getElementById('snapViewerMeta').innerText = metaParts.filter(Boolean).join(' · ');
             const linkEl = document.getElementById('snapViewerOriginalLink');
-            if (linkEl) linkEl.href = job.url || '#';
+            if (linkEl) linkEl.href = safeUrl(job.url || '');
 
             document.getElementById('snapshotViewerModal').classList.remove('hidden');
             renderLucide();
@@ -3659,6 +3659,21 @@
                 .replace(/'/g, '&#39;');
         }
 
+        // Only allow real web links in rendered hrefs (blocks javascript:/data: URLs).
+        function safeUrl(raw) {
+            try {
+                const u = new URL(String(raw || ''), window.location.origin);
+                if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+            } catch (e) { /* invalid URL */ }
+            return '#';
+        }
+
+        // Safe argument for a single-quoted JS string inside an HTML attribute.
+        // encodeURIComponent leaves ' and \ alone, so encode ' explicitly.
+        function jsArg(value) {
+            return encodeURIComponent(String(value == null ? '' : value)).replace(/'/g, '%27');
+        }
+
         let recruiterPostsCookieWarning = '';
 
         async function fetchRecruiterPosts() {
@@ -4046,7 +4061,7 @@
                 // Tech Stack Chips matching renderJobs
                 const stackTags = (post.tech_stack || '').split(',').map(s => s.trim()).filter(Boolean);
                 const techChipsHtml = stackTags.slice(0, 5).map(tag => `
-                    <button type="button" onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${encodeURIComponent(tag)}'))" class="text-[11px] font-normal px-1.5 py-0.2 rounded-[4px] bg-[#F7F6F3] text-[#5B6470] hover:text-[#1F2328] border border-[#E5E3DE] cursor-pointer transition-colors" title="Filter by ${escapeHtml(tag)}">
+                    <button type="button" onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${jsArg(tag)}'))" class="text-[11px] font-normal px-1.5 py-0.2 rounded-[4px] bg-[#F7F6F3] text-[#5B6470] hover:text-[#1F2328] border border-[#E5E3DE] cursor-pointer transition-colors" title="Filter by ${escapeHtml(tag)}">
                         ${escapeHtml(tag)}
                     </button>
                 `).join('');
@@ -4124,7 +4139,7 @@
                                 </a>
                             </div>
                             <div class="mt-0.5 flex items-center gap-1.5 text-sm text-[#5B6470] flex-wrap">
-                                <button onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${encodeURIComponent(companyOrAuthor)}'))" class="company-blur-target text-sm text-[#5B6470] hover:text-[#1F2328] font-normal hover:underline text-left cursor-pointer" title="Filter by ${escapeHtml(companyOrAuthor)}">
+                                <button onclick="event.stopPropagation(); filterByCompany(decodeURIComponent('${jsArg(companyOrAuthor)}'))" class="company-blur-target text-sm text-[#5B6470] hover:text-[#1F2328] font-normal hover:underline text-left cursor-pointer" title="Filter by ${escapeHtml(companyOrAuthor)}">
                                     ${escapeHtml(companyOrAuthor)}
                                 </button>
                                 ${secondaryAuthor ? `<span class="text-[#8C95A0]">·</span><span class="text-xs text-[#8C95A0] truncate max-w-md">${escapeHtml(secondaryAuthor)}</span>` : ''}
@@ -4747,7 +4762,7 @@
             if (remEl) remEl.innerText = `${loc.remote_pct || 0}%`;
             const triEl = document.getElementById('stat-tricity-pct');
             if (triEl) triEl.innerText = `${loc.tricity_pct || 0}%`;
-            const topCitiesHtml = (loc.top_cities || []).map(c => `<span class="bg-[#F7F6F3] text-[#5B6470] px-2 py-0.5 rounded-[4px] border border-[#E5E3DE] text-[11px] font-medium">${c[0]}: ${c[1]}</span>`).join(' ');
+            const topCitiesHtml = (loc.top_cities || []).map(c => `<span class="bg-[#F7F6F3] text-[#5B6470] px-2 py-0.5 rounded-[4px] border border-[#E5E3DE] text-[11px] font-medium">${escapeHtml(c[0])}: ${c[1]}</span>`).join(' ');
             const topCitiesEl = document.getElementById('stat-top-cities');
             if (topCitiesEl) topCitiesEl.innerHTML = topCitiesHtml || '<span class="text-[#8C95A0] text-xs">None</span>';
             
@@ -4806,7 +4821,7 @@
                     return `
                         <div class="flex items-center justify-between p-2 bg-white rounded-[6px] border border-[#E5E3DE] text-xs shadow-2xs">
                             <div>
-                                <span class="font-medium text-[#1F2328]">${item.source}</span>
+                                <span class="font-medium text-[#1F2328]">${escapeHtml(item.source)}</span>
                                 <span class="text-[10px] text-[#8C95A0] ml-1">${item.total} total (${pct}%)</span>
                             </div>
                             <div class="flex items-center gap-2 text-[11px] tabular-nums">
@@ -4822,7 +4837,7 @@
                         const pct = Math.round((count / (data.total_jobs || 1)) * 100);
                         return `
                             <div class="flex items-center justify-between p-2 bg-white rounded-[6px] border border-[#E5E3DE] text-xs shadow-2xs">
-                                <span class="font-medium text-[#1F2328]">${portal}</span>
+                                <span class="font-medium text-[#1F2328]">${escapeHtml(portal)}</span>
                                 <span class="text-[#5B6470] font-medium">${count} <span class="text-[#8C95A0] text-[10px]">(${pct}%)</span></span>
                             </div>
                         `;
@@ -4833,7 +4848,7 @@
             const skillsHtml = (data.skills || []).map(([skill, count]) => {
                 return `
                     <div class="flex items-center justify-between p-2 bg-white rounded-[6px] border border-[#E5E3DE] text-xs shadow-2xs">
-                        <span class="font-medium text-[#5B6470]">${skill}</span>
+                        <span class="font-medium text-[#5B6470]">${escapeHtml(skill)}</span>
                         <span class="font-semibold text-[#2F6FEB] bg-[#EEF4FE] px-2 py-0.5 rounded-[4px] text-[11px] border border-[#D3E2FD]">${count} offers</span>
                     </div>
                 `;

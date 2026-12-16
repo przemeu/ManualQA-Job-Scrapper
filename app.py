@@ -6,9 +6,9 @@ import re
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, JSONResponse
 from pydantic import BaseModel
 import sqlite3
 import asyncio
@@ -23,6 +23,57 @@ app = FastAPI()
 
 # Initialize DB on startup
 database.init_db()
+
+
+def _purge_legacy_linkedin_secrets():
+    """Delete extension-era LinkedIn session data.
+
+    Automation uses the dedicated app profile, so any stored `li_at` (or synced
+    cookie/UA) is a useless duplicate of a live session token sitting in the
+    database and in backups. Purging it shrinks the account's attack surface.
+    """
+    try:
+        removed = False
+        for key in ('linkedin_cookie_li_at', 'linkedin_extra_cookies_json', 'linkedin_user_agent'):
+            if database.get_setting(key, ''):
+                database.set_setting(key, '')
+                removed = True
+        if removed:
+            logger.info("Purged legacy LinkedIn li_at cookie data (automation uses the dedicated app profile).")
+    except Exception as e:
+        logger.debug(f"Could not purge legacy LinkedIn cookie data: {e}")
+
+
+_purge_legacy_linkedin_secrets()
+
+_LOCAL_HOSTNAMES = {"127.0.0.1", "localhost"}
+
+
+@app.middleware("http")
+async def _guard_local_requests(request: Request, call_next):
+    """Reject DNS-rebinding Host headers and cross-site writes to the local API.
+
+    The app has no authentication (it is meant to be local-only). Without these
+    checks, a malicious website could reach 127.0.0.1 via DNS rebinding, or a
+    cross-site form/fetch could trigger scans or LinkedIn sign-out.
+    """
+    from urllib.parse import urlsplit
+
+    host = (request.headers.get("host") or "").split(":")[0].strip().lower()
+    if host and host not in _LOCAL_HOSTNAMES:
+        return JSONResponse({"detail": "Invalid Host header"}, status_code=403)
+
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin")
+        if origin:
+            try:
+                origin_host = (urlsplit(origin).hostname or "").lower()
+            except Exception:
+                origin_host = ""
+            if origin_host not in _LOCAL_HOSTNAMES:
+                return JSONResponse({"detail": "Cross-origin request blocked"}, status_code=403)
+
+    return await call_next(request)
 
 import json
 import urllib.request
@@ -73,6 +124,16 @@ class ManualJobRequest(BaseModel):
 
 class PreviewUrlRequest(BaseModel):
     url: str
+
+def _csv_safe(value):
+    """Neutralize spreadsheet formula injection (values starting with = + - @)."""
+    if value is None:
+        return ''
+    text = str(value)
+    if text[:1] in ('=', '+', '-', '@', '\t', '\r'):
+        return "'" + text
+    return text
+
 
 def detect_source_from_url(url: str) -> str:
     u = url.lower()
@@ -1000,17 +1061,17 @@ def export_jobs_csv(status: Optional[str] = None):
     for r in rows:
         writer.writerow([
             r['id'],
-            r['title'],
-            r['company'] or '',
-            r['source'],
-            r['city'],
-            r['pay'],
-            r['status'],
-            r['stage'] or '',
-            r['salary_asked'] or '',
-            r['interview_date'] or '',
-            r['notes'] or '',
-            r['url'],
+            _csv_safe(r['title']),
+            _csv_safe(r['company'] or ''),
+            _csv_safe(r['source']),
+            _csv_safe(r['city']),
+            _csv_safe(r['pay']),
+            _csv_safe(r['status']),
+            _csv_safe(r['stage'] or ''),
+            _csv_safe(r['salary_asked'] or ''),
+            _csv_safe(r['interview_date'] or ''),
+            _csv_safe(r['notes'] or ''),
+            _csv_safe(r['url']),
             r['created_at']
         ])
     
@@ -1503,30 +1564,21 @@ def get_linkedin_cookie_status(refresh: bool = False):
 
 @app.post("/api/settings/linkedin-cookie")
 def sync_linkedin_cookie(req: LinkedInCookieSyncRequest):
-    import time as _time
-    new_val = (req.li_at or "").strip()
-    if not new_val:
-        raise HTTPException(status_code=400, detail="li_at cannot be empty")
-    current_val = database.get_setting('linkedin_cookie_li_at', '').strip()
-    updated = (new_val != current_val)
-    if updated:
-        database.set_setting('linkedin_cookie_li_at', new_val)
-        logger.info("LinkedIn li_at cookie updated via browser extension sync.")
-    if req.extra_cookies is not None:
-        database.set_setting('linkedin_extra_cookies_json', json.dumps(req.extra_cookies))
-    if req.user_agent:
-        database.set_setting('linkedin_user_agent', req.user_agent.strip())
-    # Deprecated: LinkedIn auth now uses the dedicated app profile. The synced
-    # li_at is stored for compatibility but never reused by automation.
+    """Deprecated extension endpoint: accepts payloads but never stores the token.
+
+    Storing a second copy of a live `li_at` served no purpose after the move to
+    the dedicated app profile, and every copy is a credential to protect.
+    """
+    _purge_legacy_linkedin_secrets()
     li_status = _get_linkedin_cookie_status(force_refresh=False)
     _LI_COOKIE_STATUS_CACHE["ts"] = li_status["checked_at"]
-    _LI_COOKIE_STATUS_CACHE["cookie"] = new_val
+    _LI_COOKIE_STATUS_CACHE["cookie"] = None
     _LI_COOKIE_STATUS_CACHE["status"] = li_status
     return {
         "ok": True,
-        "updated": updated,
         "deprecated": True,
-        "message": "li_at sync is deprecated; use the app's dedicated LinkedIn login.",
+        "ignored": True,
+        "message": "li_at sync is disabled; use Settings → LinkedIn → Zaloguj się instead.",
         "linkedin_status": li_status,
     }
 
@@ -1571,7 +1623,8 @@ def save_settings(update: SettingsUpdate):
     database.set_setting('telegram_token', update.telegram_token)
     database.set_setting('telegram_chat_id', update.telegram_chat_id)
     if update.linkedin_cookie_li_at:
-        database.set_setting('linkedin_cookie_li_at', update.linkedin_cookie_li_at)
+        # Legacy field: never persist a copied session token.
+        _purge_legacy_linkedin_secrets()
     if update.match_positive_keywords is not None:
         database.set_setting('match_positive_keywords', update.match_positive_keywords)
     if update.match_negative_keywords is not None:

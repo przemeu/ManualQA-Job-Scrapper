@@ -219,11 +219,14 @@ persistent Chromium profile in `linkedin_profile/`.
    automatically once the LinkedIn feed is reached.
 3. The profile is stored locally (git-ignored). **Wyloguj / usuń profil** deletes
    only the app's profile — your normal browser stays logged in.
+4. Scans reuse that profile in a **headed but off-screen** Chromium window, so the
+   browser fingerprint matches the login session. A window may flash in the
+   taskbar briefly during a scan; it never touches your normal browser.
 
 The legacy `extensions/linkedin-cookie-sync` extension and the `li_at` cookie
-field are **deprecated**: synced cookies are stored but never reused by
-automation. Public/guest LinkedIn search still works as a fallback when the app
-profile is not logged in.
+field are **deprecated**: the server discards synced cookies instead of storing
+them. Uninstall the extension in Brave if you installed it. Public/guest LinkedIn
+search still works as a fallback when the app profile is not logged in.
 
 ---
 
@@ -261,6 +264,27 @@ profile is not logged in.
 
 Supported API docs are available at `http://127.0.0.1:8000/docs` while the app is running.
 
+### Security model
+
+- The server binds to `127.0.0.1` only. A middleware rejects foreign `Host`
+  headers (DNS rebinding) and cross-site writes, so a random website cannot
+  trigger scans or sign the app's LinkedIn profile out.
+- The LinkedIn session lives **only** in `linkedin_profile/`. It is git-ignored,
+  never copied into `jobs.db`, and never shared with your everyday browser.
+- Authenticated scans run in a headed, off-screen Chromium so the fingerprint
+  (User-Agent, plugins, client hints) matches the window you logged in with.
+- The legacy `li_at` cookie field and the `extensions/linkedin-cookie-sync`
+  extension are deprecated. The server now discards synced cookies instead of
+  storing them — **uninstall the extension** if you installed it, since it keeps
+  a second copy of your session token in browser storage.
+- If you ever pasted `li_at` into Settings or ran the extension, treat that token
+  as exposed: LinkedIn → *Settings → Sign in & security → Where you're signed in*
+  → **Sign out of all sessions**, then log in again in the app. This also
+  invalidates any older database/backup copies of the token.
+- Do not use the app while logged out of LinkedIn in the app profile, and avoid
+  saving your LinkedIn password in the app's Chromium window (decline the
+  "save password" prompt).
+
 ---
 
 ## Backups
@@ -270,11 +294,14 @@ Create a ZIP backup of the working project (source, database, extensions, tests)
 ```powershell
 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $zip = "backups\JobFetcher_backup_$stamp.zip"
-$items = Get-ChildItem -Force | Where-Object { $_.Name -notin @('.git', '__pycache__', 'backups') }
+$items = Get-ChildItem -Force | Where-Object { $_.Name -notin @('.git', '__pycache__', 'backups', 'linkedin_profile') }
 Compress-Archive -Path $items.FullName -DestinationPath $zip -CompressionLevel Optimal
 ```
 
-Backups are stored in `backups/` and are not committed to Git.
+Backups are stored in `backups/` and are not committed to Git. **Never include
+`linkedin_profile/`** — it contains live LinkedIn session cookies. Do not place
+the project folder inside OneDrive/Dropbox/Google Drive, which would upload that
+session to a cloud provider.
 
 ---
 

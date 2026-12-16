@@ -3,6 +3,7 @@ from bs4 import BeautifulSoup
 from typing import Optional, Dict, Any, List
 import parsers
 import logging
+import random
 import time
 import json
 import re
@@ -1874,6 +1875,13 @@ _LI_PROFILE_LAUNCH_ARGS = [
     '--no-sandbox',
     '--disable-infobars',
     '--disable-dev-shm-usage',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--window-size=1280,900',
+    # Authenticated sessions run headed (off-screen): headless Chromium exposes
+    # "HeadlessChrome" in the UA and zero plugins, which looks like automation
+    # and can get the account challenged. Headed matches the login fingerprint.
+    '--window-position=-32000,-32000',
 ]
 
 
@@ -1908,7 +1916,7 @@ def get_linkedin_profile_status() -> Dict[str, Any]:
     }
 
 
-def _launch_linkedin_profile(p, headless: bool = True):
+def _launch_linkedin_profile(p, headless: bool = False):
     os.makedirs(LI_PROFILE_DIR, exist_ok=True)
     return p.chromium.launch_persistent_context(
         user_data_dir=LI_PROFILE_DIR,
@@ -1920,7 +1928,7 @@ def _launch_linkedin_profile(p, headless: bool = True):
 
 
 @contextmanager
-def _linkedin_profile_session(p, headless: bool = True):
+def _linkedin_profile_session(p, headless: bool = False):
     """Open the persistent app profile; only one caller may use it at a time."""
     if not _LI_PROFILE_LOCK.acquire(blocking=False):
         raise RuntimeError("LinkedIn app profile is busy (login or another scan is using it)")
@@ -1954,12 +1962,16 @@ try:
     with sync_playwright() as p:
         ctx = p.chromium.launch_persistent_context(
             user_data_dir=profile,
-            headless=True,
+            headless=False,
             args=[
                 "--disable-blink-features=AutomationControlled",
                 "--no-sandbox",
                 "--disable-infobars",
                 "--disable-dev-shm-usage",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--window-size=1280,900",
+                "--window-position=-32000,-32000",
             ],
             viewport={"width": 1280, "height": 900},
             locale="pl-PL",
@@ -2136,28 +2148,12 @@ def reset_linkedin_profile() -> Dict[str, Any]:
 
 
 def _get_linkedin_playwright_session(li_at: str) -> tuple[str, list]:
-    """Builds User-Agent and full LinkedIn cookie list (li_at + synced Brave session cookies) for Playwright."""
-    import database
-    ua = database.get_setting('linkedin_user_agent', '').strip() or (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-    )
-    cookies = [{'name': 'li_at', 'value': li_at, 'domain': '.linkedin.com', 'path': '/'}]
-    extra_raw = database.get_setting('linkedin_extra_cookies_json', '').strip()
-    if extra_raw:
-        try:
-            extra_list = json.loads(extra_raw)
-            if isinstance(extra_list, list):
-                for c in extra_list:
-                    if isinstance(c, dict) and c.get('name') and c.get('value') and c.get('name') != 'li_at':
-                        cookies.append({
-                            'name': str(c['name']),
-                            'value': str(c['value']),
-                            'domain': str(c.get('domain') or '.linkedin.com'),
-                            'path': str(c.get('path') or '/')
-                        })
-        except Exception:
-            pass
-    return ua, cookies
+    """Removed: authentication now uses the dedicated app profile.
+
+    Keeping this dead helper would make it far too easy to reintroduce the
+    cookie-sharing pattern that logs the user out of their real browser.
+    """
+    raise RuntimeError("LinkedIn automation must use the dedicated app profile, not a copied session cookie")
 
 
 def is_linkedin_cookie_valid(cookie_val: str = "") -> bool:
@@ -3234,7 +3230,7 @@ def fetch_single_linkedin_post(post_url: str, force_accept: bool = False,
                     _safe_close(pg)
             else:
                 with _safe_scan_browser() as p:
-                    with _linkedin_profile_session(p, headless=True) as ctx:
+                    with _linkedin_profile_session(p) as ctx:
                         pg = ctx.new_page()
                         try:
                             _parse_with_page(pg)
@@ -3330,7 +3326,7 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
             ctx = None
             if profile_logged_in:
                 try:
-                    ctx = stack.enter_context(_linkedin_profile_session(p, headless=True))
+                    ctx = stack.enter_context(_linkedin_profile_session(p))
                     logger.info(f"Scanning LinkedIn Content Search with dedicated app profile (last {hours}h)...")
                 except Exception as e_profile:
                     logger.warning(f"Could not open LinkedIn app profile: {e_profile}")
@@ -3351,6 +3347,10 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
                         for q_idx, q_url in enumerate(content_queries):
                             if is_stop_requested():
                                 break
+                            if q_idx:
+                                # Space out authenticated searches instead of firing
+                                # four in a row from a brand-new session.
+                                page.wait_for_timeout(2500 + random.randrange(0, 2500))
                             update_progress("LI Posts", f"Content query {q_idx + 1}/{len(content_queries)}", "Scanning LinkedIn Feed...")
                             try:
                                 page.goto(q_url, wait_until="domcontentloaded", timeout=15000)
@@ -3503,9 +3503,13 @@ def scrape_linkedin_recruiter_posts(hours: int = 24) -> Dict[str, Any]:
                     if close_pub_ctx:
                         _safe_close(pub_ctx)
 
-                for urn, p_url in discovered_urls[:25]:
+                for idx_post, (urn, p_url) in enumerate(discovered_urls[:25]):
                     if is_stop_requested():
                         break
+                    if idx_post:
+                        # Small human-like pause: 25 back-to-back post loads look
+                        # like a scraper to LinkedIn's abuse detection.
+                        time.sleep(1.5 + random.random() * 2.0)
                     record_scanned("LI Posts", p_url)
                     res = fetch_single_linkedin_post(p_url, force_accept=False, profile_ctx=ctx)
                     if res and res.get('accepted'):
